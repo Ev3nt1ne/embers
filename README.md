@@ -171,9 +171,10 @@ Change a number in [config/prices.toml](config/prices.toml) and run
 [tools/rewrites.py](tools/rewrites.py) counts and prices the cold rewrites in your own subagent
 transcripts, before Embers and after: [docs/measuring.md](docs/measuring.md#measure-your-own).
 With `--savings` it prints what Embers saved you: your subagents' prompt cost without Embers and
-with it, measured where they ran that way and computed for the other; what the relay and the
-waiting rule each cost and saved, in all and week by week; and what the transcripts cannot show,
-which pulls both ways:
+with it, measured where they ran that way and computed for the other; what the relay, the
+waiting rule and the guide each cost and saved, measured and projected from how your main
+sessions sent work back before Embers and with it; what Embers' own text costs in every
+session; all of it week by week; and what the transcripts cannot show, which pulls both ways:
 [docs/measuring.md](docs/measuring.md#did-embers-save-you-money).
 
 ### Sources

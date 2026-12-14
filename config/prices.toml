@@ -130,6 +130,15 @@ output_tokens = 150
 # measured rewrites were 150k-620k; 300k sits in that range. ASSUMPTION.
 reference_context_tokens = 300_000
 
+[text]
+# Characters per token, to price Embers' own texts (the guide, the waiting rule, the relay's
+# line in the list of agent types) from their length. MEASURED: the first requests of 477 main
+# sessions and 710 subagents in the author's transcripts (to 2026-12-14), whose whole prompt the
+# transcript records (system, tools and messages): their characters over their prompt tokens
+# gave a median of 2.85 for main sessions and 2.82 for subagents (middle half 2.79 to 2.88), and
+# about the same for system text, tool definitions and messages taken apart.
+chars_per_token = 2.85
+
 [measured]
 # The author's two weeks, 117 subagents: 19 cold rewrites of 150k-620k tokens, about 7.1M tokens
 # in all. Source: the author's own study of their subagent transcripts, 2026-11-19 (not

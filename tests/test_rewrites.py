@@ -76,6 +76,8 @@ def lines_for(agent_id, steps):
             out.append(line)
         elif step["kind"] == "api":
             out.append({"type": "api-request", "timestamp": ts(step["at"]), "agentId": agent_id})
+        elif step["kind"] == "raw":
+            out.append(step["line"])
         else:
             n += 1
             rid = step["rid"] or f"req_{agent_id}_{n}"
@@ -118,6 +120,15 @@ class Fixture:
         if agent_type is not None:
             (d / f"agent-{agent_id}.meta.json").write_text(
                 json.dumps({"agentType": agent_type, "description": "synthetic"}))
+        return path
+
+    def session(self, session_id, steps, project="project-a"):
+        """A main session's transcript: <root>/<project>/<session>.jsonl."""
+        d = self.root / project
+        d.mkdir(parents=True, exist_ok=True)
+        path = d / f"{session_id}.jsonl"
+        path.write_text("\n".join(json.dumps(x) for x in lines_for("main", steps)) + "\n",
+                        encoding="utf-8")
         return path
 
     def run(self, *args):
@@ -1094,11 +1105,12 @@ class SavingsTable(unittest.TestCase):
                           usd(s["on"]["saved_usd"]), f"{s['on']['saved_share']:.1%}"])
         self.assertEqual(row("subagents"), ["2", "2"])
         text = " ".join(line.strip() for line in lines)
-        self.assertIn("Not priced: the guide's advice to start a fresh agent rather than resume "
-                      "a cold one", text)
-        self.assertIn("What else it cannot see", text)
+        self.assertIn("What it cannot see", text)
         self.assertIn("agents polled long jobs before Embers too", text)
         self.assertIn("past the break-even of docs/math.md section 3", text)
+        self.assertIn("The guide's fresh agents are the returns over the threshold the rate "
+                      "expects and the window did not show, never observed", text)
+        self.assertIn("2.85 characters a token", text)
         self.assertNotIn("lower bound", out)
 
     def every_part(self):
@@ -1144,15 +1156,22 @@ class SavingsTable(unittest.TestCase):
         lines = out.splitlines()
         usd = lambda x: f"${x:,.2f}"  # noqa: E731
         net = lambda x: ("+" if x >= 0.005 else "-" if x <= -0.005 else "") + usd(abs(x))  # noqa: E731
-        for group, title in (("on", "Embers on, each part undone:"),
-                             ("off", "Embers off, the best Embers could have done in hindsight:")):
+        rows = [("relay", "relay"), ("  projected", "relay, projected"),
+                ("waiting rule", "waiting rule"), ("  projected", "waiting rule, projected"),
+                ("guide", "guide"), ("  projected", "guide, projected"),
+                ("own costs", "own costs"), ("total, measured", "total"),
+                ("total, projected", "total, projected")]
+        for group, title in (("on", "priced from the rates before Embers:"),
+                             ("off", "the main session's behaviour priced from the rates with "
+                                     "Embers:")):
             start = lines.index(title)
             self.assertEqual(lines[start + 1].split(), ["part", "cost", "saved", "net"])
-            for k, part in enumerate(("relay", "waiting rule", "total")):
+            for k, (label, part) in enumerate(rows):
                 with self.subTest(group=group, part=part):
                     p = s[group]["parts"][part]
-                    cells = lines[start + 2 + k][len("  " + part):].split()
-                    self.assertTrue(lines[start + 2 + k].startswith("  " + part))
+                    line = lines[start + 2 + k]
+                    self.assertTrue(line.startswith("  " + label + " "))
+                    cells = line[len("  " + label):].split()
                     self.assertEqual(cells[:3], [usd(p["cost_usd"]), usd(p["saved_usd"]),
                                                  net(p["net_usd"])])
         on, off = s["on"], s["off"]
@@ -1259,6 +1278,361 @@ class SavingsTable(unittest.TestCase):
             code, out = self.fx.run("--savings")
         self.assertEqual(code, 0)
         self.assertIn("Embers saved", out)
+
+
+# --- Embers' own costs ---------------------------------------------------------------------------
+
+GUIDE_TEXT = rules.manager_guide(rules.FALLBACK)
+RELAY_LINE = "- embers:relay: a 1-hour agent (Tools: All tools)"
+CPT = 2.85  # characters per token, config/prices.toml [text]
+
+
+def raw(line):
+    return {"kind": "raw", "line": line}
+
+
+def later(steps, seconds):
+    """The same steps, `seconds` later."""
+    return [dict(s, at=s["at"] + seconds) for s in steps]
+
+
+def guide_context(at=1, text=GUIDE_TEXT):
+    """The SessionStart hooks' added context: another plugin's item, then Embers' guide."""
+    return raw({"type": "attachment", "timestamp": ts(at), "attachment": {
+        "type": "hook_additional_context", "content": ["another plugin: hello", text],
+        "hookName": "SessionStart", "toolUseID": "t1", "hookEvent": "SessionStart"}})
+
+
+def agent_listing(at=2):
+    return raw({"type": "attachment", "timestamp": ts(at), "attachment": {
+        "type": "agent_listing_delta", "addedTypes": ["claude", "embers:relay"],
+        "addedLines": ["- claude: a catch-all agent", RELAY_LINE], "removedTypes": [],
+        "isInitial": True}})
+
+
+def compaction(at):
+    return raw({"type": "system", "subtype": "compact_boundary", "timestamp": ts(at),
+                "content": "Conversation compacted"})
+
+
+def plain(read, write_1h=0, write_5m=0, compacted=False, own=()):
+    """A request as classify() leaves it, for the pricing functions."""
+    return {"model": OPUS, "start": T0, "input": 0, "read": read, "write_5m": write_5m,
+            "write_1h": write_1h, "output": 0, "own": list(own), "compacted": compacted}
+
+
+class OwnCosts(unittest.TestCase):
+    def setUp(self):
+        self.fx = Fixture()
+        self.prices = rw.Prices(thresholds.load())
+
+    def tearDown(self):
+        self.fx.close()
+
+    def test_the_price_file_holds_the_measured_characters_per_token(self):
+        self.assertEqual(thresholds.load()["text"]["chars_per_token"], CPT)
+
+    def test_the_texts_are_read_from_their_attachments_and_only_their_length_kept(self):
+        steps = [guide_context(1), agent_listing(2), req(10, 20_000, 0, write_1h=5_000),
+                 tool_result(16), req(17, 25_000, 0, write_1h=1_000, tool=False),
+                 compaction(30), guide_context(31), req(40, 0, 0, write_1h=30_000)]
+        agent = rw.read_agent(self.fx.session("s1", steps))
+        reqs = agent["requests"]
+        self.assertEqual(reqs[0]["own"], [(rw.OWN_GUIDE, len(GUIDE_TEXT)),
+                                          (rw.OWN_LISTING, len(RELAY_LINE) + 1)])
+        self.assertEqual((reqs[1]["own"], reqs[1]["compacted"]), ([], False))
+        self.assertEqual((reqs[2]["own"], reqs[2]["compacted"]),
+                         ([(rw.OWN_GUIDE, len(GUIDE_TEXT))], True))
+        self.assertTrue(agent["guide"] and agent["listing"])
+        self.assertNotIn(GUIDE_TEXT[:40], json.dumps(agent, default=str))
+        sub = rw.read_agent(self.fx.agent("a1", [raw(json.loads(hook_context()))] + warm_agent()))
+        self.assertEqual(sub["requests"][0]["own"], [(rw.OWN_RULE, len(RULE_TEXT))])
+        self.assertFalse(sub["guide"])
+
+    def test_another_relay_type_or_hook_is_not_embers_text(self):
+        steps = [guide_context(1, text="some other guide"), agent_listing(2),
+                 req(10, 0, 40_000, tool=False)]
+        agent = rw.read_agent(self.fx.session("s1", steps), relay_type="my:relay")
+        self.assertEqual(agent["requests"][0]["own"], [])
+        self.assertFalse(agent["guide"])
+
+    def test_a_copy_is_written_once_read_after_and_written_again_when_the_cache_is_gone(self):
+        tokens = 1_000
+        reqs = [plain(20_000, write_1h=5_000, own=[(rw.OWN_GUIDE, tokens * CPT)]),
+                plain(25_000, write_1h=1_000),   # read past the copy: read
+                plain(5_000),                    # wrote nothing, did not reach it: input
+                plain(1_000, write_1h=30_000),   # cold: written again at its write price
+                plain(31_000, compacted=True)]   # compacted: the copy is gone
+        costs = rw.own_text_costs(reqs, self.prices, CPT)
+        usd = [sum(u for _, u in c) for c in costs]
+        for got, want in zip(usd, [W1, R, 1.0, W1, 0.0]):
+            self.assertAlmostEqual(got, want * tokens * USD)
+        self.assertEqual({k for c in costs for k, _ in c}, {rw.OWN_GUIDE})
+
+    def test_added_and_inherited_copies(self):
+        tokens = 1_000
+        reqs = [plain(0, write_5m=10_000), plain(11_000, write_5m=500)]
+        added = rw.own_text_costs(reqs, self.prices, CPT, [(1, rw.OWN_RULE, tokens * CPT)])
+        self.assertEqual(added[0], [])
+        self.assertAlmostEqual(added[1][0][1], W5 * tokens * USD)
+        inherited = rw.own_text_costs(reqs, self.prices, CPT,
+                                      inherited=[(rw.OWN_GUIDE, tokens * CPT)])
+        # a fork's first request reads its parent's prefix, the copy in it, when it reads past it
+        self.assertAlmostEqual(inherited[0][0][1], W5 * tokens * USD)
+        self.assertAlmostEqual(inherited[1][0][1], R * tokens * USD)
+
+    def test_the_copies_a_transcript_would_have_carried_with_embers(self):
+        texts = {rw.OWN_GUIDE: 100, rw.OWN_RULE: 50, rw.OWN_LISTING: 20}
+        main = {"type": None, "listing": True,
+                "requests": [plain(0), plain(10), plain(0, compacted=True)]}
+        self.assertEqual(sorted(rw.added_own_texts(main, texts, True)),
+                         [(0, rw.OWN_GUIDE, 100), (0, rw.OWN_LISTING, 20),
+                          (2, rw.OWN_GUIDE, 100), (2, rw.OWN_LISTING, 20)])
+        sub = {"type": "general-purpose", "listing": False, "requests": [plain(0), plain(10)]}
+        self.assertEqual(rw.added_own_texts(sub, texts, False), [(0, rw.OWN_RULE, 50)])
+        self.assertEqual(rw.added_own_texts(dict(sub, listing=True), texts, False),
+                         [(0, rw.OWN_RULE, 50), (0, rw.OWN_LISTING, 20)])
+        self.assertEqual(rw.added_own_texts(sub, texts, False, one_hour=True), [])
+        self.assertEqual(rw.added_own_texts(dict(sub, type=rw.RELAY), texts, False), [])
+        had = dict(sub, requests=[plain(0, own=[(rw.OWN_RULE, 50)]), plain(10)])
+        self.assertEqual(rw.added_own_texts(had, texts, False), [])
+
+    def test_the_current_texts_are_the_hooks_own(self):
+        texts = rw.own_texts_of()
+        n = rules.numbers()[0]
+        self.assertEqual(texts[rw.OWN_GUIDE], len(rules.manager_guide(n)))
+        self.assertEqual(texts[rw.OWN_RULE], len(rules.waiting_rule(n)))
+        self.assertGreater(texts[rw.OWN_LISTING], len("- embers:relay: "))
+
+    def test_the_own_cost_row_prices_the_main_sessions_by_hand(self):
+        # on: a session with the guide, read once after it is written; off: a session without
+        # it, priced with the current guide and relay line at its start
+        steps = [req(10, 20_000, 0, write_1h=5_000), tool_result(16),
+                 req(17, 25_000, 0, write_1h=1_000, tool=False)]
+        day = 86_400
+        self.fx.session("off", steps)
+        self.fx.session("on", [guide_context(1)] + later(steps, day))
+        s = self.fx.summary("--savings")["savings"]
+        texts = rw.own_texts_of()
+        self.assertEqual((s["on"]["own"]["sessions"], s["off"]["own"]["sessions"]), (1, 1))
+        self.assertAlmostEqual(s["on"]["own"]["usd"][rw.OWN_GUIDE],
+                               len(GUIDE_TEXT) / CPT * (W1 + R) * USD)
+        self.assertAlmostEqual(s["off"]["own"]["usd"][rw.OWN_GUIDE],
+                               texts[rw.OWN_GUIDE] / CPT * (W1 + R) * USD)
+        self.assertAlmostEqual(s["off"]["own"]["usd"][rw.OWN_LISTING],
+                               texts[rw.OWN_LISTING] / CPT * (W1 + R) * USD)
+        for group in ("off", "on"):
+            own = s[group]["parts"]["own costs"]
+            self.assertAlmostEqual(own["cost_usd"], sum(s[group]["own"]["usd"].values()))
+            self.assertEqual(own["saved_usd"], 0.0)
+        _, out = self.fx.run("--savings")
+        self.assertIn("in 1 main session and 0 subagents", out)
+
+    def test_a_fork_carries_its_parent_sessions_guide(self):
+        steps = [req(10, 20_000, 0, write_1h=5_000, tool=False)]
+        self.fx.session("s1", [guide_context(1)] + steps)
+        self.fx.agent("f1", [req(20, 30_000, 2_000, tool=False)], "fork", session="s1")
+        s = self.fx.summary("--savings")["savings"]
+        texts = rw.own_texts_of()
+        # the fork holds no rule, so it counts as off: its copies at today's lengths, read
+        self.assertEqual(s["off"]["own"]["subagents"], 1)
+        self.assertAlmostEqual(s["off"]["own"]["usd"][rw.OWN_GUIDE],
+                               texts[rw.OWN_GUIDE] / CPT * R * USD)
+        self.assertEqual(s["off"]["own"]["usd"][rw.OWN_RULE], 0.0)
+
+
+# --- the projected rows --------------------------------------------------------------------------
+
+class Projection(unittest.TestCase):
+    two_groups = SavingsTable.two_groups
+    every_part = SavingsTable.every_part
+
+    def setUp(self):
+        self.fx = Fixture()
+        self.cfg = thresholds.load()
+        self.prices = rw.Prices(self.cfg)
+
+    def tearDown(self):
+        self.fx.close()
+
+    def test_a_returns_values_and_the_fresh_agent_at_the_guides_threshold(self):
+        # k = 10 follow-up turns; at the D the threshold X implies, a fresh agent costs what a
+        # cold resume of X tokens does: (w5 + k r)(S + F) + D (w5 + o h + k r) = (w5 + k r) X
+        v = rw.return_values(plain(0) | {"prev_cached": 200_000}, self.prices, self.cfg)
+        self.assertAlmostEqual(v["excess"], (W5 - R) * 200_000 * USD)
+        self.assertAlmostEqual(v["resume"], (W5 + 10 * R) * 200_000 * USD)
+        self.assertAlmostEqual(v["fresh"], (W5 + 10 * R) * 150_000 * USD)
+
+    def late_agents(self):
+        self.fx.agent("a1", resume_agent())                        # late, 200k: over X
+        self.fx.agent("a2", warm_agent())
+        self.fx.agent("a3", relay_agent(1800), "embers:relay")     # relay, under the hour
+        self.fx.agent("a4", poll_agent(3, 175), extra=[hook_context()])  # rule: polled
+        self.fx.agent("a5", tool_wait_agent())                     # own: gone cold
+        return [rw.classify(rw.read_agent(p)) for p in rw.find_transcripts(self.fx.root)]
+
+    def test_late_returns_are_resumes_past_the_5_minute_lifetime(self):
+        agents = {a["id"]: a for a in self.late_agents()}
+        late = rw.late_returns(agents["a1"]["requests"])
+        self.assertEqual([(r["gap_s"], r["prev_cached"]) for r in late], [(1201.0, 200_000)])
+        self.assertEqual(rw.late_returns(agents["a5"]["requests"]), [])  # a tool wait
+        self.assertEqual(len(rw.late_returns(agents["a3"]["requests"])), 1)
+
+    def test_reference_rates_by_hand(self):
+        ref = rw.reference_rates(self.late_agents(), self.prices, self.cfg, (None, None))
+        self.assertEqual((ref["agents"], ref["relays"], ref["returns"], ref["returns_over"]),
+                         (5, 1, 2, 1))
+        self.assertEqual((ref["relay_returns_warm"], ref["ordinary_returns_over"]), (1, 1))
+        self.assertAlmostEqual(ref["returns_per_agent"], 2 / 5)
+        self.assertAlmostEqual(ref["relay_1h_usd"], (W1 - W5) * 43_500 * USD)
+        self.assertAlmostEqual(ref["relay_1h_usd_per_agent"], (W1 - W5) * 43_500 * USD / 5)
+        self.assertAlmostEqual(ref["resume_over_mean_usd"], (W5 + 10 * R) * 200_000 * USD)
+        self.assertAlmostEqual(ref["fresh_over_mean_usd"], (W5 + 10 * R) * 150_000 * USD)
+        self.assertEqual((ref["own_waits"], ref["own_polled_share"]), (1, 0.0))
+        self.assertEqual((ref["rule_waits"], ref["rule_polled_share"]), (1, 1.0))
+        none = rw.reference_rates(self.late_agents(), self.prices, self.cfg, (None, T0))
+        self.assertEqual((none["agents"], none["returns_per_agent"]), (0, 0.0))
+        self.assertIsNone(none["own_polled_share"])
+
+    def test_default_reference_periods(self):
+        agents = self.late_agents()
+        first_on = min(r["start"] for a in agents if a["embers_rule"] or a["type"] == rw.RELAY
+                       for r in a["requests"])
+        self.assertEqual(rw.default_references(agents),
+                         {"before": (None, first_on), "with": (first_on, None)})
+        day = T0 + timedelta(days=1)
+        self.assertEqual(rw.default_references(agents, ranges=[(day, None), (T0, day)]),
+                         {"before": (None, T0), "with": (T0, None)})
+        self.assertIsNone(rw.default_references(agents, ranges=[(None, day)])["before"])
+
+    def week(self, late, polled=0, cold=0, agents=10):
+        return {"since": T0, "agents": set(range(agents)), "late": late, "polled": polled,
+                "cold": cold}
+
+    def test_project_on_by_hand(self):
+        ref = {"returns_per_agent": 0.3, "returns_over_per_agent": 0.2, "own_polled_share": 0.5,
+               "resume_over_mean_usd": 2.0, "fresh_over_mean_usd": 0.5}
+        entries = [(T0, rw.PART_RELAY, rw.COST, 1.0), (T0, rw.PART_RELAY, rw.SAVED, 3.0),
+                   (T0, rw.PART_RULE, rw.COST, 0.4), (T0, rw.PART_RULE, rw.SAVED, 2.0),
+                   (T0, rw.PART_OWN, rw.COST, 9.9)]
+        # 3 returns expected; 1 to an ordinary agent and 4 to relays: the relays are credited
+        # with 2 of their 4, so half the savings on work sent back (3.0); the rule keeps what
+        # goes beyond the half of its 5 waits polled anyway; 2 over X expected and 4 seen
+        late = [{"relay": True, "over": True}] * 4 + [{"relay": False, "over": False}]
+        out, note = rw.project_on(self.week(late, polled=4, cold=1), entries, [(T0, 3.0)], ref)
+        parts = rw._parts_of(out)
+        self.assertAlmostEqual(note["relay_credit"], 0.5)
+        self.assertAlmostEqual(parts["relay, projected"]["cost_usd"], 1.0)
+        self.assertAlmostEqual(parts["relay, projected"]["saved_usd"], 3.0 - 0.5 * 3.0)
+        self.assertAlmostEqual(note["rule_credit"], (4 - 0.5 * 5) / 4)
+        self.assertAlmostEqual(parts["waiting rule, projected"]["cost_usd"], 0.4 * 0.375)
+        self.assertAlmostEqual(parts["waiting rule, projected"]["saved_usd"], 2.0 * 0.375)
+        self.assertEqual((note["fresh"], parts["guide, projected"]["net_usd"]), (0.0, 0.0))
+        self.assertEqual(parts["own costs"]["cost_usd"], 0.0)  # its own part, not projected
+        # no returns seen: the 2 expected over X went to fresh agents
+        out, note = rw.project_on(self.week([]), entries, [(T0, 3.0)], ref)
+        parts = rw._parts_of(out)
+        self.assertEqual((note["fresh"], note["relay_credit"]), (2.0, 1.0))
+        self.assertAlmostEqual(parts["guide, projected"]["saved_usd"], 2 * 2.0)
+        self.assertAlmostEqual(parts["guide, projected"]["cost_usd"], 2 * 0.5)
+        # no reference period: as measured, no guide
+        out, _ = rw.project_on(self.week([]), entries, [(T0, 3.0)], None)
+        parts = rw._parts_of(out)
+        self.assertAlmostEqual(parts["relay, projected"]["net_usd"], 2.0)
+        self.assertAlmostEqual(parts["waiting rule, projected"]["net_usd"], 1.6)
+        self.assertEqual(parts["guide, projected"]["net_usd"], 0.0)
+
+    def test_project_off_by_hand(self):
+        ref = {"relay_1h_usd_per_agent": 0.2, "relay_warm_per_agent": 0.1,
+               "ordinary_over_per_agent": 0.05, "rule_polled_share": 0.75}
+        late = [{"under_hour": True, "over": True, "excess": 1.0, "resume": 5.0, "fresh": 2.0},
+                {"under_hour": True, "over": True, "excess": 3.0, "resume": 7.0, "fresh": 2.0},
+                {"under_hour": False, "over": True, "excess": 4.0, "resume": 9.0, "fresh": 2.0}]
+        entries = [(T0, rw.PART_RULE, rw.COST, 0.3), (T0, rw.PART_RULE, rw.SAVED, 1.2),
+                   (T0, rw.PART_RELAY, rw.COST, 5.0)]
+        out, note = rw.project_off(self.week(late, polled=1, cold=3), entries, ref)
+        parts = rw._parts_of(out)
+        # 10 subagents: premium 2.0; relays catch 1 of the 2 under the hour, worth 2.0 on average
+        self.assertAlmostEqual(parts["relay, projected"]["cost_usd"], 2.0)
+        self.assertAlmostEqual(parts["relay, projected"]["saved_usd"], 2.0)
+        # 3 over X, 1 caught, 0.5 left cold: 1.5 fresh agents at the week's means
+        self.assertAlmostEqual(note["fresh"], 1.5)
+        self.assertAlmostEqual(parts["guide, projected"]["saved_usd"], 1.5 * 7.0)
+        self.assertAlmostEqual(parts["guide, projected"]["cost_usd"], 1.5 * 2.0)
+        # 75% of 4 waits polled with the rule, 1 on their own: 2 of the 3 cold ones
+        self.assertAlmostEqual(note["rule_credit"], 2 / 3)
+        self.assertAlmostEqual(parts["waiting rule, projected"]["cost_usd"], 0.2)
+        self.assertAlmostEqual(parts["waiting rule, projected"]["saved_usd"], 0.8)
+
+    def every_row(self):
+        # the SavingsTable fixtures, with main sessions on both sides and a week between
+        self.every_part()
+        steps = [req(10, 20_000, 0, write_1h=5_000), tool_result(16),
+                 req(17, 25_000, 0, write_1h=1_000, tool=False)]
+        self.fx.session("main-off", steps)
+        self.fx.session("main-on", [guide_context(1)] + later(steps, 86_400))
+        self.fx.agent("on9", [dict(s, at=s["at"] + 8 * 86_400) for s in resume_agent()],
+                      extra=[hook_context()])
+
+    def test_the_totals_add_up_their_rows_and_the_measured_ones_stay(self):
+        self.every_row()
+        s = self.fx.summary("--savings")["savings"]
+        for group in ("off", "on"):
+            parts = s[group]["parts"]
+            for key in ("cost_usd", "saved_usd", "net_usd"):
+                self.assertAlmostEqual(parts["total, projected"][key],
+                                       sum(parts[p][key] for p in rw.PROJECTED_PARTS))
+                self.assertAlmostEqual(parts["total"][key],
+                                       sum(parts[p][key] for p in rw.MEASURED_PARTS))
+            self.assertAlmostEqual(parts["total"]["net_usd"], s[group]["saved_usd"])
+            self.assertEqual(parts["guide"]["net_usd"], 0.0)
+            self.assertGreater(parts["own costs"]["cost_usd"], 0.0)
+        self.assertGreater(s["on"]["parts"]["guide, projected"]["saved_usd"], 0.0)
+        self.assertGreater(s["off"]["parts"]["relay, projected"]["cost_usd"], 0.0)
+        rates = s["on"]["projection"]["rates"]
+        self.assertEqual(rates["until"], min(
+            r["start"] for a in [rw.classify(rw.read_agent(p))
+                                 for p in rw.find_transcripts(self.fx.root)]
+            if a["embers_rule"] or a["type"] == rw.RELAY for r in a["requests"]).isoformat())
+
+    def test_the_weeks_cover_every_row(self):
+        self.every_row()
+        since = T0.date().isoformat()
+        until = (T0 + timedelta(days=15)).date().isoformat()
+        s = self.fx.summary("--savings", "--since", since, "--until", until)["savings"]
+        self.assertEqual(len(s["weeks"]), 3)
+        for group in ("off", "on"):
+            for part in rw.ALL_PARTS + tuple(rw.TOTALS):
+                with self.subTest(group=group, part=part):
+                    self.assertAlmostEqual(sum(w[group][part] for w in s["weeks"]),
+                                           s[group]["parts"][part]["net_usd"])
+        self.assertEqual(len(s["on"]["projection"]["weeks"]), 3)
+        _, out = self.fx.run("--savings", "--since", since, "--until", until)
+        self.assertIn("Net saved per week, Embers on", out)
+        self.assertIn("Net saved per week, Embers off", out)
+        head = next(line for line in out.splitlines() if line.strip().startswith("week"))
+        self.assertEqual(head.split(), ["week", "cost", "relay", "rule", "guide", "total",
+                                        "relay", "rule", "guide", "own", "total"])
+
+    def test_the_rates_and_their_periods_are_printed(self):
+        self.every_row()
+        s = self.fx.summary("--savings")["savings"]
+        _, out = self.fx.run("--savings")
+        before, with_ = s["on"]["projection"]["rates"], s["off"]["projection"]["rates"]
+        self.assertIn(f"rates before Embers, {before['first'][:16].replace('T', ' ')} .. "
+                      f"{before['last'][:16].replace('T', ' ')}: "
+                      f"{before['agents']} subagents", out)
+        self.assertIn(f"rates with Embers, {with_['first'][:16].replace('T', ' ')}", out)
+        self.assertIn(f"{before['returns']} late return", out)
+
+    def test_the_periods_can_be_named(self):
+        self.every_row()
+        s = self.fx.summary("--savings", "--rates-before", "..2030-01-08",
+                            "--rates-with", "2030-01-09..2030-01-20")["savings"]
+        self.assertEqual(s["on"]["projection"]["rates"]["until"], "2030-01-08T00:00:00+00:00")
+        self.assertEqual(s["off"]["projection"]["rates"]["since"], "2030-01-09T00:00:00+00:00")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            rw.main(["--root", str(self.fx.root), "--rates-before", "..2030-01-08"])
 
 
 if __name__ == "__main__":
