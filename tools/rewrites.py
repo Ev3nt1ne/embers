@@ -25,8 +25,8 @@ cached: the cache it should have found was gone, and it wrote the context again.
 use A, what Embers would have cost and saved; from it on is use B, what it cost and saved; a
 window across it prints both. Embers' first use is the first request of a subagent whose
 transcript holds the waiting rule Embers' SubagentStart hook injects, or of the relay;
---embers-on names the dates instead. Each use gives two estimates, side by side: (i) exact,
-the real requests priced the other way, and (ii) probabilistic, the main session's behaviour
+--embers-on names the dates instead. Each use gives two estimates, side by side: exact, the
+real requests priced the other way, and probabilistic, the main session's behaviour
 priced from rates measured in another period (--rates-before, --rates-with). Both subtract
 Embers' own text, in every context that carries it, main sessions included. Per use: the bill
 without and with Embers, the saving, where it comes from part by part (the relay, the waiting
@@ -628,9 +628,9 @@ def embers_parts(agent, since=None, until=None, relay_type=RELAY, ranges=None):
 #
 # The window splits at Embers' first use (first_use): before it is use A, where the tool says
 # what Embers would have cost and saved; from it on is use B, where it says what Embers cost and
-# saved. Each use gives two estimates. (i) exact prices the real requests the other way: in use A
+# saved. Each use gives two estimates. Exact prices the real requests the other way: in use A
 # with Embers at its best (with_embers), in use B without it (without_embers); how the main
-# session acted stays as it was. (ii) probabilistic prices the main session's behaviour from
+# session acted stays as it was. Probabilistic prices the main session's behaviour from
 # rates measured in a reference period (reference_rates, project_on, project_off): in use A the
 # rates with Embers, in use B those before it. Both subtract Embers' own text, in every context
 # that carries it (own_text_costs).
@@ -638,7 +638,7 @@ def embers_parts(agent, since=None, until=None, relay_type=RELAY, ranges=None):
 # Each amount is kept as an entry, (when, part, kind, usd): part is one of ALL_PARTS, kind is
 # COST (what the part costs that would not be paid without it) or SAVED (what it saves), when is
 # the start of the request the amount belongs to, or the start of the week for an amount of
-# (ii). The per-part table and the per-week split are sums of the entries.
+# the probabilistic estimate. The per-part table and the per-week split are sums of the entries.
 
 USE_A, USE_B = "A", "B"
 PART_RELAY = "relay"
@@ -647,7 +647,8 @@ PART_GUIDE = "guide"
 PART_OWN = "own costs"
 PROBABLE = ", probabilistic"
 PARTS = (PART_RELAY, PART_RULE)
-# (i) cannot price the guide: a cold resume it replaced leaves nothing in the transcripts
+# The exact estimate cannot price the guide: a cold resume it replaced leaves nothing in the
+# transcripts
 EXACT_PARTS = (PART_RELAY, PART_RULE, PART_OWN)
 PROBABLE_PARTS = (PART_RELAY + PROBABLE, PART_RULE + PROBABLE, PART_GUIDE + PROBABLE, PART_OWN)
 ALL_PARTS = PARTS + PROBABLE_PARTS
@@ -862,7 +863,7 @@ def week_of(bounds, at):
 
 
 def weeks_of(ledger, bounds):
-    """Per week: the real bill, and each part's and each total's net. The ledger holds
+    """Per week: the actual bill, and each part's and each total's net. The ledger holds
     ("bill", when, usd) and ("part", when, entry)."""
     weeks = [{"bill_usd": 0.0, "entries": []} for _ in bounds]
     for kind, at, value in ledger:
@@ -1253,18 +1254,18 @@ def one_use(use, agents, prices, cfg, since, until, relay_type, ranges, sessions
             bounds):
     """One use over [since, until): every subagent with requests in it, in the bill.
 
-    Use A, before Embers' first use: (i) exact prices the requests with Embers at its best
+    Use A, before Embers' first use: exact prices the requests with Embers at its best
     (with_embers), and Embers' own text is today's, added to every context (added_own_texts);
-    (ii) probabilistic prices the main session's behaviour from ref, the rates with Embers
-    (project_off). Use B, from Embers' first use on: (i) prices the requests that ran with
+    probabilistic prices the main session's behaviour from ref, the rates with Embers
+    (project_off). Use B, from Embers' first use on: exact prices the requests that ran with
     Embers without it (without_embers), and a request that ran without Embers saved nothing;
-    Embers' own text is what the transcripts carry; (ii) prices the behaviour from ref, the
-    rates before Embers (project_on).
+    Embers' own text is what the transcripts carry; probabilistic prices the behaviour from
+    ref, the rates before Embers (project_on).
 
     The bill is what the subagents' prompts cost, plus Embers' text in the main sessions. The
-    real bill is the one without Embers in use A and the one with it in use B; each estimate's
-    other bill is the real one less or plus its saving. Both estimates subtract Embers' own
-    text. What neither can see pulls both ways, so no figure is a bound."""
+    actual bill is the one without Embers in use A and the one with it in use B; each
+    estimate's other bill is the actual one less or plus its saving. Both estimates subtract
+    Embers' own text. What neither can see pulls both ways, so no figure is a bound."""
     b = use == USE_B
     lifetimes = (cfg["ttl"]["five_minutes_s"], cfg["ttl"]["one_hour_s"])
     cpt = cfg["text"]["chars_per_token"]
@@ -1368,7 +1369,7 @@ def one_use(use, agents, prices, cfg, since, until, relay_type, ranges, sessions
                 entries.append(e)
                 ledger.append(("part", r["start"], e))
                 if main and b:
-                    # in the real bill with Embers; a subagent's copies are in its prompts
+                    # in the actual bill with Embers; a subagent's copies are in its prompts
                     own["main_usd"] += usd
                     ledger.append(("bill", r["start"], usd))
 
@@ -1413,9 +1414,9 @@ def one_use(use, agents, prices, cfg, since, until, relay_type, ranges, sessions
         g[key] = {"without_usd": without, "with_usd": real if b else real - saved,
                   "saved_usd": saved, "saved_share": saved / without if without else None,
                   "parts": {row.replace(PROBABLE, ""): parts[row]["net_usd"] for row in rows}}
-    g["exact"]["parts"][PART_GUIDE] = None  # (i) cannot price it
+    g["exact"]["parts"][PART_GUIDE] = None  # exact cannot price it
     if ref is None:
-        g["probabilistic"]["parts"][PART_GUIDE] = None  # nor (ii), without a period's rates
+        g["probabilistic"]["parts"][PART_GUIDE] = None  # nor probabilistic, without rates
     g["projection"] = {
         "rates": ref,
         "weeks": notes,
@@ -1564,12 +1565,12 @@ def _answer(u):
 
 
 def _use_table(u):
-    """One use: the two bills and the saving, (i) and (ii) side by side, then where the saving
-    comes from, part by part."""
+    """One use: the two bills and the saving, exact and probabilistic side by side, then where
+    the saving comes from, part by part."""
     est = (u["exact"], u["probabilistic"])
-    rows = [("", "(i) exact", "(ii) probabilistic")]
+    rows = [("", "exact", "probabilistic")]
     for which in ("without", "with"):
-        label = f"bill {which} Embers" + (", the real one" if which == u["real"] else "")
+        label = f"bill {which} Embers" + (" (actual)" if which == u["real"] else "")
         rows.append((label, *(_usd(e[f"{which}_usd"]) for e in est)))
     rows.append(("saved", *(_net(e["saved_usd"]) for e in est)))
     rows.append(("where the saving comes from:", "", ""))
@@ -1578,8 +1579,8 @@ def _use_table(u):
 
 
 def _weeks_lines(u):
-    """Per week: the real bill and the saving in (i) and in (ii)."""
-    rows = [("week", "real bill", "saved (i)", "saved (ii)")]
+    """Per week: the actual bill and the saving, exact and probabilistic."""
+    rows = [("week", "actual bill", "saved, exact", "saved, probabilistic")]
     rows += [(f"{_time(w['since'], '')} .. {_time(w['until'], '')}", _usd(w["bill_usd"]),
               _net(w[TOTAL]), _net(w[TOTAL_PROBABLE])) for w in u["weeks"]]
     return _table(rows, "<>>>")
@@ -1595,7 +1596,7 @@ DETAIL_ROWS = [("relay", PART_RELAY, PART_RELAY + PROBABLE),
 
 
 def _parts_lines(u):
-    """Each part's cost, saving and net, in (i) and in (ii)."""
+    """Each part's cost, saving and net, exact and probabilistic."""
     parts = u["parts"]
     unpriced = u["probabilistic"]["parts"][PART_GUIDE] is None
 
@@ -1605,20 +1606,20 @@ def _parts_lines(u):
         p = parts[key]
         return _usd(p["cost_usd"]), _usd(p["saved_usd"]), _net(p["net_usd"])
 
-    rows = [("", "(i) cost", "saved", "net", "(ii) cost", "saved", "net")]
+    rows = [("", "exact cost", "saved", "net", "probabilistic cost", "saved", "net")]
     rows += [(label, *cells(i), *cells(ii)) for label, i, ii in DETAIL_ROWS]
     return _table(rows, "<>>>>>>")
 
 
-DETAIL_WEEK_COLUMNS = [("(i) relay", PART_RELAY), ("rule", PART_RULE), ("own", PART_OWN),
-                       ("total", TOTAL), ("(ii) relay", PART_RELAY + PROBABLE),
+DETAIL_WEEK_COLUMNS = [("exact relay", PART_RELAY), ("rule", PART_RULE), ("own", PART_OWN),
+                       ("total", TOTAL), ("probabilistic relay", PART_RELAY + PROBABLE),
                        ("rule", PART_RULE + PROBABLE), ("guide", PART_GUIDE + PROBABLE),
                        ("own", PART_OWN), ("total", TOTAL_PROBABLE)]
 
 
 def _detail_weeks_lines(u):
-    """Per week: the real bill and each part's net, in (i) and in (ii)."""
-    rows = [("week", "real bill") + tuple(label for label, _ in DETAIL_WEEK_COLUMNS)]
+    """Per week: the actual bill and each part's net, exact and probabilistic."""
+    rows = [("week", "actual bill") + tuple(label for label, _ in DETAIL_WEEK_COLUMNS)]
     rows += [(f"{_time(w['since'], '')} .. {_time(w['until'], '')}", _usd(w["bill_usd"]),
               *(_net(w[key]) for _, key in DETAIL_WEEK_COLUMNS)) for w in u["weeks"]]
     return _table(rows, "<" + ">" * (len(rows[0]) - 1))
@@ -1630,35 +1631,43 @@ def _notes_b(u, X):
     weeks = proj["weeks"]
     rates = proj["rates"]
     notes = [
-        ("relay (i)", f"{_n(u['relays'], 'relay')}: the 1-hour write price on all their writes, "
-                      f"against {_n(u['requests_cold'], 'request')} 5 to 60 minutes after the "
-                      "one before, which a 5-minute cache would have had to write again"),
-        ("waiting rule (i)", f"{_n(u['with_rule'], 'subagent')} with the rule: "
-                             f"{_n(u['chains'], 'run')} of waits in its form, whose "
-                             f"{_n(u['polls_removed'], 'later wait')} would not have run, and "
-                             f"{_n(u['chains_cold'], 'wait')} past 5 minutes that one long wait "
-                             "would have let expire"),
-        ("guide (i)", "n/a: a resume the guide replaced with a fresh agent leaves nothing in "
-                      "the transcripts to price"),
+        ("relay, exact",
+         f"{_n(u['relays'], 'relay')}: the 1-hour write price on all their writes, "
+         f"against {_n(u['requests_cold'], 'request')} 5 to 60 minutes after the "
+         "one before, which a 5-minute cache would have had to write again"),
+        ("waiting rule, exact",
+         f"{_n(u['with_rule'], 'subagent')} with the rule: "
+         f"{_n(u['chains'], 'run')} of waits in its form, whose "
+         f"{_n(u['polls_removed'], 'later wait')} would not have run, and "
+         f"{_n(u['chains_cold'], 'wait')} past 5 minutes that one long wait "
+         "would have let expire"),
+        ("guide, exact",
+         "n/a: a resume the guide replaced with a fresh agent leaves nothing in "
+         "the transcripts to price"),
     ]
     if not rates:
-        return notes + [("relay (ii)", "no period before Embers to take rates from: as in (i)"),
-                        ("waiting rule (ii)", "no period before Embers: as in (i)"),
-                        ("guide (ii)", "n/a: no period before Embers to take rates from")]
+        return notes + [
+            ("relay, probabilistic",
+             "no period before Embers to take rates from: as in the exact estimate"),
+            ("waiting rule, probabilistic", "no period before Embers: as in the exact estimate"),
+            ("guide, probabilistic", "n/a: no period before Embers to take rates from")]
     returns = sum(w["relay_returns"] for w in weeks)
     credited = sum(w["relay_credit"] * w["relay_returns"] for w in weeks)
     expected = sum(w["expected"] for w in weeks)
     share = rates["own_polled_share"]
     return notes + [
-        ("relay (ii)", f"credited with {credited:,.1f} of its {_n(returns, 'late return')}, "
-                       f"against {expected:,.1f} expected at the rate before Embers"),
-        ("waiting rule (ii)", "as in (i): no waits past 5 minutes before Embers"
+        ("relay, probabilistic",
+         f"credited with {credited:,.1f} of its {_n(returns, 'late return')}, "
+         f"against {expected:,.1f} expected at the rate before Embers"),
+        ("waiting rule, probabilistic",
+         "as in the exact estimate: no waits past 5 minutes before Embers"
          if share is None else
          f"less the waits agents kept alive on their own before Embers: {share:.0%} of "
          "waits past 5 minutes"),
-        ("guide (ii)", f"{proj['fresh']:,.1f} fresh agents in place of resumes over {X:,} "
-                       f"tokens: {sum(w['expected_over'] for w in weeks):,.1f} expected at the "
-                       f"rate before Embers, {sum(w['seen_over'] for w in weeks):,} seen")]
+        ("guide, probabilistic",
+         f"{proj['fresh']:,.1f} fresh agents in place of resumes over {X:,} "
+         f"tokens: {sum(w['expected_over'] for w in weeks):,.1f} expected at the "
+         f"rate before Embers, {sum(w['seen_over'] for w in weeks):,} seen")]
 
 
 def _notes_a(u, X):
@@ -1667,34 +1676,41 @@ def _notes_a(u, X):
     weeks = proj["weeks"]
     rates = proj["rates"]
     notes = [
-        ("relay (i)", f"{_n(u['would_be_relays'], 'subagent')} sent work back late, priced as "
-                      "relays: the 1-hour write price on their writes, against "
-                      f"{_n(u['relay_rewrites_read'], 'cache')} rebuilt under an hour, read "
-                      "instead"),
-        ("waiting rule (i)", f"{_n(u['tool_waits_polled'], 'wait')} on a tool and "
-                             f"{_n(u['notifications_polled'], 'wait')} for a notification whose "
-                             f"cache expired, kept alive instead by {_n(u['polls'], 'short wait')}"),
-        ("guide (i)", "n/a: (i) already gives every return a relay"),
+        ("relay, exact",
+         f"{_n(u['would_be_relays'], 'subagent')} sent work back late, priced as "
+         "relays: the 1-hour write price on their writes, against "
+         f"{_n(u['relay_rewrites_read'], 'cache')} rebuilt under an hour, read "
+         "instead"),
+        ("waiting rule, exact",
+         f"{_n(u['tool_waits_polled'], 'wait')} on a tool and "
+         f"{_n(u['notifications_polled'], 'wait')} for a notification whose "
+         f"cache expired, kept alive instead by {_n(u['polls'], 'short wait')}"),
+        ("guide, exact", "n/a: the exact estimate already gives every return a relay"),
     ]
     if not rates:
-        return notes + [("relay (ii)", "no period with Embers to take rates from: as in (i)"),
-                        ("waiting rule (ii)", "no period with Embers: as in (i)"),
-                        ("guide (ii)", "n/a: no period with Embers to take rates from")]
+        return notes + [
+            ("relay, probabilistic",
+             "no period with Embers to take rates from: as in the exact estimate"),
+            ("waiting rule, probabilistic", "no period with Embers: as in the exact estimate"),
+            ("guide, probabilistic", "n/a: no period with Embers to take rates from")]
     agents = sum(w["agents"] for w in weeks)
     under = sum(w["under_hour"] for w in weeks)
     share = rates["rule_polled_share"]
     cold = u["tool_waits_polled"] + u["notifications_polled"]
     return notes + [
-        ("relay (ii)", f"the relays' 1-hour price per subagent with Embers, for "
-                       f"{_n(agents, 'subagent')}; relays catch "
-                       f"{sum(w['relay_caught'] for w in weeks):,.1f} of "
-                       f"{_n(under, 'late return')} under the hour"),
-        ("waiting rule (ii)", "none: no waits past 5 minutes with Embers" if share is None else
+        ("relay, probabilistic",
+         f"the relays' 1-hour price per subagent with Embers, for "
+         f"{_n(agents, 'subagent')}; relays catch "
+         f"{sum(w['relay_caught'] for w in weeks):,.1f} of "
+         f"{_n(under, 'late return')} under the hour"),
+        ("waiting rule, probabilistic",
+         "none: no waits past 5 minutes with Embers" if share is None else
          f"with the rule, agents kept {share:.0%} of waits past 5 minutes alive: "
          f"{sum(w['rule_credit'] * w['cold'] for w in weeks):,.1f} of the "
          f"{_n(cold, 'wait')} whose cache expired kept alive"),
-        ("guide (ii)", f"{proj['fresh']:,.1f} fresh agents in place of resumes over {X:,} "
-                       f"tokens, of {_n(sum(w['over'] for w in weeks), 'late return')} over it")]
+        ("guide, probabilistic",
+         f"{proj['fresh']:,.1f} fresh agents in place of resumes over {X:,} "
+         f"tokens, of {_n(sum(w['over'] for w in weeks), 'late return')} over it")]
 
 
 def _own_note(u):
@@ -1708,7 +1724,7 @@ def _own_note(u):
 
 
 def _rates_lines(rates, use, X):
-    """What (ii) rests on: the reference period and its rates."""
+    """What the probabilistic estimate rests on: the reference period and its rates."""
     if not rates:
         return []
     when = f"{(rates['first'] or '-')[:16]} .. {(rates['last'] or '-')[:16]}".replace("T", " ")
@@ -1718,7 +1734,7 @@ def _rates_lines(rates, use, X):
     share = "-" if share is None else f"{share:.0%}"
     if use == USE_B:
         return [
-            f"  (ii) takes the rates before Embers, {when}: {_n(n, 'subagent')};",
+            f"  probabilistic takes the rates before Embers, {when}: {_n(n, 'subagent')};",
             f"    {_n(rates['returns'], 'late return')} ({rates['returns_per_agent']:.3f} a "
             f"subagent, mean context {rates['return_mean_tokens']:,.0f} tokens), "
             f"{rates['returns_over']:,} over {X:,} ({rates['returns_over_per_agent']:.3f});",
@@ -1728,7 +1744,7 @@ def _rates_lines(rates, use, X):
             f"    {share} of {_n(waits, 'wait')} past 5 minutes kept alive by repeated short "
             "waits, in agents without the rule"]
     return [
-        f"  (ii) takes the rates with Embers, {when}: {_n(n, 'subagent')}, "
+        f"  probabilistic takes the rates with Embers, {when}: {_n(n, 'subagent')}, "
         f"{_n(rates['relays'], 'relay')};",
         f"    relays' 1-hour price {_usd(rates['relay_1h_usd'])} "
         f"({rates['relay_1h_usd_per_agent']:.3f} a subagent); "
@@ -1739,14 +1755,6 @@ def _rates_lines(rates, use, X):
         f"{_n(waits, 'wait')} past 5 minutes kept alive, in the rule's agents"]
 
 
-SUMMARY = [
-    "Embers is a Claude Code plugin that lowers what your subagents cost (the helper agents a",
-    "main session, the conversation you type in, starts) by keeping their prompt cache alive:",
-    "the part of a prompt already sent, which Claude reads back about 25 times cheaper than it",
-    "processes it anew, and which expires 5 minutes after a subagent's last request.",
-    "The bill is what your subagents' prompts cost at list prices, plus Embers' own text in your",
-    "main sessions.",
-]
 # One line beside each part of Embers, for a reader who does not know them.
 SOURCE_NOTES = {
     PART_RELAY: "an agent whose cache lasts 1 hour, for work sent back",
@@ -1755,24 +1763,24 @@ SOURCE_NOTES = {
     PART_OWN: "the text Embers adds to prompts costs too",
 }
 LEGEND = {
-    ("i", USE_A): "  (i) exact, use A: the real requests priced with Embers at its best: a relay "
+    ("i", USE_A): "  exact, use A: the real requests priced with Embers at its best: a relay "
                   "wherever work came back, every expiring wait kept alive.",
-    ("i", USE_B): "  (i) exact, use B: the real requests priced without Embers; the main session "
+    ("i", USE_B): "  exact, use B: the real requests priced without Embers; the main session "
                   "sends work back exactly as it did.",
-    ("ii", USE_A): "  (ii) probabilistic, use A: how often work came back late and waits stayed "
+    ("ii", USE_A): "  probabilistic, use A: how often work came back late and waits stayed "
                    "alive, at the rates seen with Embers.",
-    ("ii", USE_B): "  (ii) probabilistic, use B: how often work came back late and waits stayed "
+    ("ii", USE_B): "  probabilistic, use B: how often work came back late and waits stayed "
                    "alive, at the rates seen before Embers.",
 }
 CAVEATS = [
     "What neither estimate can see, pulling both ways:",
-    "  - (i) in use B credits the rule with every run of waits in its form, though agents",
-    "    waited in steps before Embers too; (ii) takes out the share they did on their own. A",
-    "    wait in another form, which the rule kept alive, is credited in neither, which makes",
-    "    the real saving larger;",
-    "  - (i) in use A gives a relay exactly where work came back, and keeps every expiring",
+    "  - exact, in use B, credits the rule with every run of waits in its form, though agents",
+    "    waited in steps before Embers too; probabilistic takes out the share they did on their",
+    "    own. A wait in another form, which the rule kept alive, is credited in neither, which",
+    "    makes the real saving larger;",
+    "  - exact, in use A, gives a relay exactly where work came back, and keeps every expiring",
     "    wait alive however long, past the break-even of docs/math.md section 3 included;",
-    "  - (ii) applies another period's rates per subagent: different work comes back at",
+    "  - probabilistic applies another period's rates per subagent: different work comes back at",
     "    another rate. The guide's fresh agents are the late returns over the threshold that",
     "    the rate expects and the period did not show, never observed; each one's lost work is",
     "    the one the threshold implies (docs/math.md sections 1 and 4);",
@@ -1797,7 +1805,7 @@ def _opening(s):
 
 def _detail_lines(u, X, chars_per_token):
     """For --detail: each part's cost and saving, why each row reads as it does, the counts,
-    the rates (ii) rests on, and each part week by week."""
+    the rates the probabilistic estimate rests on, and each part week by week."""
     out = ["", "  Each part's cost and saving:"] + _parts_lines(u)
     out += ["  Why each row (a late return: work sent back to a subagent more than 5 minutes "
             "after its last request began):"]
@@ -1823,12 +1831,12 @@ def _detail_lines(u, X, chars_per_token):
 
 
 def render_savings(s, unknown_models=(), unreadable=0, detail=False):
-    """A plain summary and one answer line per use; then per use the two bills, the saving and
-    where it comes from, in (i) exact and (ii) probabilistic, and the weeks; then how to read
-    it. With detail, the costs, counts, rates and caveats behind each row."""
+    """The window and one answer line per use; then per use the two bills, the saving and where
+    it comes from, exact and probabilistic, and the weeks; then how to read it. With detail,
+    the costs, counts, rates and caveats behind each row."""
     uses = s["uses"]
     X = s["resume_cold_below"]
-    out = SUMMARY + _opening(s) + [""]
+    out = _opening(s) + [""]
     if not uses:
         out.append("No subagent requests in the window.")
     out += [_answer(u) for u in uses]
@@ -1854,8 +1862,8 @@ def render_savings(s, unknown_models=(), unreadable=0, detail=False):
     if uses:
         out += ["", "How to read it:"]
         out += [LEGEND[(est, u["use"])] for est in ("i", "ii") for u in uses]
-        out += ["  + = Embers saved money, - = it cost more than it saved; n/a = (i) cannot "
-                "price this part.",
+        out += ["  + = Embers saved money, - = it cost more than it saved; n/a = the exact "
+                "estimate cannot price this part.",
                 "  A week cut by Embers' first use, or by the window's end, is shorter."]
         if detail:
             out += [""] + CAVEATS

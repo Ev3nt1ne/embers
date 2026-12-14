@@ -1118,9 +1118,9 @@ class SavingsTable(unittest.TestCase):
         usd = lambda x: f"${x:,.2f}"  # noqa: E731
         net = lambda x: ("+" if x >= 0.005 else "-" if x <= -0.005 else "") + usd(abs(x))  # noqa: E731
         money = lambda x: ("-" if x <= -0.005 else "") + usd(abs(x))  # noqa: E731
-        self.assertTrue(lines[0].startswith("Embers is a Claude Code plugin"))
-        opening = " ".join(lines[:9])
-        self.assertIn("The bill is what your subagents' prompts cost at list prices", opening)
+        self.assertTrue(lines[0].startswith("Window "))
+        self.assertNotIn("Embers is a Claude Code plugin", out)
+        opening = " ".join(lines[:3])
         self.assertIn("Embers was first used 2030-01-08 09:00 (its first subagent request): "
                       "before that is use A", opening)
         answer_a = (f"Use A, before Embers, start .. 2030-01-08 09:00: Embers would have saved "
@@ -1140,12 +1140,12 @@ class SavingsTable(unittest.TestCase):
             start = lines.index(title)
             self.assertGreater(start, lines.index(answer_b))
             table = lines[start + 1:start + 10]
-            self.assertEqual(table[0].split(), ["(i)", "exact", "(ii)", "probabilistic"])
+            self.assertEqual(table[0].split(), ["exact", "probabilistic"])
             ex, pr = u["exact"], u["probabilistic"]
             for line, label, cells in (
-                    (table[1], f"bill without Embers{', the real one' * (real == 'without')}",
+                    (table[1], f"bill without Embers{' (actual)' * (real == 'without')}",
                      [usd(ex["without_usd"]), usd(pr["without_usd"])]),
-                    (table[2], f"bill with Embers{', the real one' * (real == 'with')}",
+                    (table[2], f"bill with Embers{' (actual)' * (real == 'with')}",
                      [usd(ex["with_usd"]), usd(pr["with_usd"])]),
                     (table[3], "saved", [net(ex["saved_usd"]), net(pr["saved_usd"])]),
                     (table[5], "relay", [net(ex["parts"]["relay"]), net(pr["parts"]["relay"])]),
@@ -1165,8 +1165,10 @@ class SavingsTable(unittest.TestCase):
         # the legend comes last, and the default output keeps to plain words
         legend = lines.index("How to read it:")
         self.assertGreater(legend, lines.index(title))
-        self.assertIn("  + = Embers saved money, - = it cost more than it saved; n/a = (i) "
-                      "cannot price this part.", lines[legend:])
+        self.assertIn("  + = Embers saved money, - = it cost more than it saved; n/a = the exact "
+                      "estimate cannot price this part.", lines[legend:])
+        for label in ("(i)", "(ii)", "the real one", "real bill"):
+            self.assertNotIn(label, out)
         for key in (("i", rw.USE_A), ("i", rw.USE_B), ("ii", rw.USE_A), ("ii", rw.USE_B)):
             self.assertIn(rw.LEGEND[key], lines[legend:])
         for word in ("Embers on", "Embers off", "measured", "projected", "undone", "hindsight",
@@ -1219,7 +1221,7 @@ class SavingsTable(unittest.TestCase):
             for part in ("relay", "waiting rule"):
                 self.assertNotEqual(parts[part]["cost_usd"], 0.0)
                 self.assertNotEqual(parts[part]["saved_usd"], 0.0)
-            # Embers' own text is subtracted in (i) as in (ii); in A, today's rule is added
+            # Embers' own text is subtracted in exact as in probabilistic; in A, today's rule is added
             if u is a:
                 self.assertGreater(parts["own costs"]["cost_usd"], 0.0)
             for key in ("cost_usd", "saved_usd", "net_usd"):
@@ -1252,7 +1254,8 @@ class SavingsTable(unittest.TestCase):
         self.assertEqual(len(starts), 2)
         for u, start in zip(s["uses"], starts):
             self.assertEqual(lines[start + 1].split(),
-                             ["(i)", "cost", "saved", "net", "(ii)", "cost", "saved", "net"])
+                             ["exact", "cost", "saved", "net", "probabilistic", "cost", "saved",
+                              "net"])
             for k, (label, i, ii) in enumerate(rows):
                 with self.subTest(use=u["use"], part=label):
                     line = lines[start + 2 + k]
@@ -1302,8 +1305,8 @@ class SavingsTable(unittest.TestCase):
         self.assertEqual(b["weeks"][2]["bill_usd"], 0.0)
         _, out = self.fx.run("--savings", "--since", since, "--until", until)
         lines = out.splitlines()
-        self.assertEqual(sum(line.split() == ["week", "real", "bill", "saved", "(i)", "saved",
-                                              "(ii)"] for line in lines), 2)
+        self.assertEqual(sum(line.split() == ["week", "actual", "bill", "saved,", "exact",
+                                              "saved,", "probabilistic"] for line in lines), 2)
         for w in b["weeks"][1:]:
             self.assertIn(f"  {w['since'][:10]} .. {w['until'][:10]}  ", out)
         row = next(line for line in lines if line.startswith("  2030-01-14 .. 2030-01-21"))
@@ -1594,7 +1597,7 @@ class OwnCosts(unittest.TestCase):
             own = u["parts"]["own costs"]
             self.assertAlmostEqual(own["cost_usd"], sum(u["own"]["usd"].values()))
             self.assertEqual(own["saved_usd"], 0.0)
-        # the guide in a main session is in the real bill with Embers, not in the one without
+        # the guide in a main session is in the actual bill with Embers, not in the one without
         self.assertAlmostEqual(b["bill_usd"], b["measured_usd"] + b_guide)
         self.assertAlmostEqual(a["bill_usd"], a["measured_usd"])
         _, out = self.fx.run("--savings", "--embers-on", f"{day1}..", "--detail")
@@ -1785,9 +1788,11 @@ class Projection(unittest.TestCase):
         self.assertEqual(len(b["projection"]["weeks"]), 3)
         _, out = self.fx.run("--savings", "--since", since, "--until", until, "--detail")
         heads = [line.split() for line in out.splitlines() if line.strip().startswith("week")]
-        self.assertEqual(heads, [["week", "real", "bill", "saved", "(i)", "saved", "(ii)"],
-                                 ["week", "real", "bill", "(i)", "relay", "rule", "own", "total",
-                                  "(ii)", "relay", "rule", "guide", "own", "total"]] * 2)
+        self.assertEqual(heads, [["week", "actual", "bill", "saved,", "exact", "saved,",
+                                  "probabilistic"],
+                                 ["week", "actual", "bill", "exact", "relay", "rule", "own",
+                                  "total", "probabilistic", "relay", "rule", "guide", "own",
+                                  "total"]] * 2)
 
     def test_the_rates_and_their_periods_are_in_the_detail(self):
         self.every_row()
@@ -1795,12 +1800,12 @@ class Projection(unittest.TestCase):
         _, out = self.fx.run("--savings", "--detail")
         before = use(s, rw.USE_B)["projection"]["rates"]
         with_ = use(s, rw.USE_A)["projection"]["rates"]
-        self.assertIn(f"(ii) takes the rates before Embers, "
+        self.assertIn(f"probabilistic takes the rates before Embers, "
                       f"{before['first'][:16].replace('T', ' ')} .. "
                       f"{before['last'][:16].replace('T', ' ')}: "
                       f"{before['agents']} subagents", out)
-        self.assertIn(f"(ii) takes the rates with Embers, {with_['first'][:16].replace('T', ' ')}",
-                      out)
+        self.assertIn(f"probabilistic takes the rates with Embers, "
+                      f"{with_['first'][:16].replace('T', ' ')}", out)
         self.assertIn(f"{before['returns']} late return", out)
         _, plain_out = self.fx.run("--savings")
         self.assertNotIn("takes the rates", plain_out)

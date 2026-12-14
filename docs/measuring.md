@@ -231,23 +231,23 @@ the whole window use B, and in use B a request outside every range saved nothing
 
 **The output**, in this order:
 
-1. A sentence on what Embers is and what the bill is: your subagents' prompts at list prices
-   from [config/prices.toml](../config/prices.toml), each request at its own model, plus
-   Embers' own text in your main sessions.
+1. The window, and where Embers' first use splits it.
 2. One answer line per use: *Embers saved $X (exact) / $Y (probabilistic) on a bill of $Z*, or
-   *would have saved* in use A. The bill is the real one.
-3. Per use, a table with two estimates side by side, (i) exact and (ii) probabilistic: the bill
-   without Embers, the bill with it (one of the two is the real one, and the row says which),
-   what Embers saved, and where the saving comes from, one row per part with a line on what the
-   part is: the relay, the waiting rule, the guide, and Embers' own text. A part that (i) cannot
-   price shows *n/a*.
+   *would have saved* in use A. The bill is the actual one, what was really paid: your
+   subagents' prompts at list prices from [config/prices.toml](../config/prices.toml), each
+   request at its own model, plus Embers' own text in your main sessions.
+3. Per use, a table with two estimates side by side, exact and probabilistic: the bill without
+   Embers, the bill with it (one of the two is the actual one, marked *(actual)*), what Embers
+   saved, and where the saving comes from, one row per part with a line on what the part is:
+   the relay, the waiting rule, the guide, and Embers' own text. A part that the exact estimate
+   cannot price shows *n/a*.
 4. Per use, the weeks: 7 days from `--since` (from the first request's day when it is left
-   out), the week of Embers' first use cut in two, each with the real bill and the saving in
-   (i) and in (ii).
-5. How to read it: what (i) and (ii) assume, per use, and that *+* means Embers saved money and
-   *-* that it cost more than it saved.
+   out), the week of Embers' first use cut in two, each with the actual bill and the saving,
+   exact and probabilistic.
+5. How to read it: what the two estimates assume, per use, and that *+* means Embers saved
+   money and *-* that it cost more than it saved.
 
-**(i) exact** prices the real requests the other way:
+**Exact** prices the real requests the other way:
 
 - *Use A, with Embers at its best.* A subagent with a
   cold rewrite on a resume would have been the relay. All its writes are priced at the 1-hour
@@ -270,7 +270,7 @@ the whole window use B, and in use B a request outside every range saved nothing
   and what it read is priced as a 5-minute write. Every other subagent is left as it ran, with
   `--embers-on` those in the dates without the rule.
 
-(i) holds fixed how the main session acted. It cannot price the guide, whose effect is a
+Exact holds fixed how the main session acted. It cannot price the guide, whose effect is a
 resume that did not happen, so the guide's row reads *n/a* there.
 
 | Part | Cost | Saved |
@@ -281,7 +281,7 @@ resume that did not happen, so the guide's row reads *n/a* there.
 | use A: waiting rule | the polls | the rewrites after a tool wait or a notification |
 | both: Embers' own text | the guide, the rule and the relay's line in every context that carries them | |
 
-**(ii) probabilistic** prices the main session's behaviour, which (i) holds fixed, from rates
+**Probabilistic** prices the main session's behaviour, which exact holds fixed, from rates
 measured in a reference period: how often work went back to a subagent after its 5-minute
 cache had lapsed (a *late return*), how large the subagent was, and how often agents kept a
 long wait warm by polling. Use B takes them from the period before Embers, use A from the
@@ -291,13 +291,13 @@ subagents.
 
 | Part | Use B: without Embers, from the rates before | Use A: with Embers, from the rates with |
 |---|---|---|
-| relay | as in (i), but credited only with the late returns the rate before Embers expects | the 1-hour premium per subagent; relays catch late returns under the hour at the rate with Embers |
-| waiting rule | as in (i), less the share of long waits agents polled on their own | (i)'s polls, for the share of cold waits the rule's agents would have polled |
+| relay | as in exact, but credited only with the late returns the rate before Embers expects | the 1-hour premium per subagent; relays catch late returns under the hour at the rate with Embers |
+| waiting rule | as in exact, less the share of long waits agents polled on their own | exact's polls, for the share of cold waits the rule's agents would have polled |
 | guide | the late returns over 150,000 tokens the rate expects and the week did not show went to fresh agents: each saves a cold resume and costs a fresh agent | the week's late returns over 150,000 tokens that relays do not catch, and that the rate with Embers does not leave cold, go to fresh agents |
 
 [math.md](math.md#4-what-embers-saved) derives each one, and how a fresh agent is priced.
 
-**Embers' own text**, subtracted in (i) and in (ii), is the guide (in every main session,
+**Embers' own text**, subtracted in both estimates, is the guide (in every main session,
 background sessions included), the waiting rule (in every 5-minute subagent) and the relay's
 line in the list of agent types (in every main session, and every subagent that can start
 agents). Each is priced request by request, written once and read after, written again when
@@ -307,35 +307,35 @@ text. A fork carries its parent session's guide. In use B the row is the copies 
 transcripts carry; in use A it is an estimate, which the output says: today's texts, added to
 every main session and subagent where the transcripts have none.
 
-**`--detail`** adds, per use, each part's cost and saving in (i) and in (ii), a line on why each
-row reads as it does with the counts it priced, the counts of subagents, requests and main
-sessions, the rates (ii) rests on and their period, and each part's net week by week; and, at
+**`--detail`** adds, per use, each part's cost and saving, exact and probabilistic, a line on
+why each row reads as it does with the counts it priced, the counts of subagents, requests and
+main sessions, the rates probabilistic rests on and their period, and each part's net week by week; and, at
 the end, what neither estimate can see. `--json` carries the same figures, one entry per use in
 `uses`: its two estimates (`exact`, `probabilistic`), the parts (`parts`), Embers' own text
-(`own`), the rates and the per-week counts of (ii) (`projection`), and the weeks (`weeks`).
+(`own`), the rates and the per-week counts of probabilistic (`projection`), and the weeks (`weeks`).
 
 **How to read it.**
 
 - Read each use on its own. Use A and use B are different stretches of work, so their bills are
   not comparable with each other.
-- (i) replays what happened; (ii) asks what the main session would have done otherwise, from
-  what it did in another period. Read the two side by side: where they differ, the difference
-  is behaviour that (i) holds fixed.
+- Exact replays what happened; probabilistic asks what the main session would have done
+  otherwise, from what it did in another period. Read the two side by side: where they differ,
+  the difference is behaviour that exact holds fixed.
 - The guide's fresh agents are never observed: a resume that did not happen leaves nothing in
-  the transcripts. (ii)'s guide row counts the late returns over 150,000 tokens that the
+  the transcripts. Probabilistic's guide row counts the late returns over 150,000 tokens that the
   reference rate expects and the window did not show, and prices each as a fresh agent, whose
   lost work is the one the guide's threshold implies. If such work was simply not sent back, the
   real saving was larger; if the window's work would have come back less often anyway, smaller.
-- (ii) applies another period's rates per subagent. Work that differs between the two periods,
+- Probabilistic applies another period's rates per subagent. Work that differs between the two periods,
   in how often it comes back or how large it grows, moves it; name the periods with
   `--rates-before` and `--rates-with` to test that.
-- In use B, neither estimate is a bound. (i)'s waiting rule row credits the rule with every poll
-  chain in a subagent that had it, though agents polled long jobs before Embers too; (ii) takes
-  out the share they polled on their own. A wait in another form than the rule's, which the rule
-  kept warm, is credited in neither, which makes the real saving larger. (i)'s relay row counts
-  each late return as a cold resume of the same agent; (ii) credits only as many as the rate
-  before Embers expects.
-- In use A, (i) is the best Embers could have done: the relay picked exactly where work came
+- In use B, neither estimate is a bound. Exact's waiting rule row credits the rule with every
+  poll chain in a subagent that had it, though agents polled long jobs before Embers too;
+  probabilistic takes out the share they polled on their own. A wait in another form than the
+  rule's, which the rule kept warm, is credited in neither, which makes the real saving larger.
+  Exact's relay row counts each late return as a cold resume of the same agent; probabilistic
+  credits only as many as the rate before Embers expects.
+- In use A, exact is the best Embers could have done: the relay picked exactly where work came
   back, and nowhere else, and every wait that went cold polled, however long, as the rule does,
   past the break-even of [math.md](math.md#3-waiting-on-a-tool) included. A relay picked for
   one-shot work pays the 1-hour write for nothing, so the real saving there may be smaller.
