@@ -23,7 +23,8 @@ cached: the cache it should have found was gone, and it wrote the context again.
 without Embers, measured and computed as if Embers had been on; and those that ran with it,
 measured and computed as if it had been off. A subagent ran with Embers when its transcript
 holds the waiting rule Embers' SubagentStart hook injects, or it is the relay; --embers-on
-names the dates instead.
+names the dates instead. Under the table, per column, what each part of Embers (the relay,
+the waiting rule) cost, saved and netted, then the same nets week by week.
 """
 import argparse
 import json
@@ -32,7 +33,7 @@ import os
 import re
 import statistics
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -66,6 +67,9 @@ TIE_S = 2.0
 # The first words of the waiting rule (hooks/rules.py), which Claude Code stores in the
 # transcript as an attachment of the SubagentStart hook: a subagent with it ran with Embers.
 EMBERS_RULE_MARK = "Embers: waiting without losing your prompt cache"
+# A Bash command in the waiting rule's form (hooks/rules.py):
+# `timeout 170 bash -c 'until <done-condition>; do sleep 15; done'`.
+POLL_COMMAND = re.compile(r"\buntil\b.*\bdo\b.*\bsleep\b", re.S)
 
 
 def default_root():
@@ -103,7 +107,7 @@ def _new_request(rid, line, ts, pending):
         "id": rid, "model": line["message"].get("model") or "",
         "start": pending["request_at"] or pending["last_at"] or ts, "end": ts,
         "input": 0, "read": 0, "write_5m": 0, "write_1h": 0, "output": 0,
-        "stop_reason": None, "tool_use": False, "tools": [],
+        "stop_reason": None, "tool_use": False, "tools": [], "poll": False,
         "events": pending["events"],
     }
 
@@ -118,6 +122,15 @@ def _tool_call(block):
     if isinstance(args.get("timeout"), (int, float)):
         call["timeout_s"] = args["timeout"] / 1000
     return call
+
+
+def _is_poll(block):
+    """Whether a tool call is a wait in the waiting rule's form, a Bash `until ...; do sleep`
+    loop. Read from the command and kept as a yes or no; the command itself is never kept."""
+    args = block.get("input") if isinstance(block.get("input"), dict) else {}
+    command = args.get("command")
+    return (block.get("name") == "Bash" and isinstance(command, str)
+            and POLL_COMMAND.search(command) is not None)
 
 
 def _text_of(content):
@@ -191,6 +204,7 @@ def _apply_usage(req, line, ts, tool_names):
         if isinstance(b, dict) and b.get("type") == "tool_use":
             req["tool_use"] = True
             req["tools"].append(_tool_call(b))
+            req["poll"] = req["poll"] or _is_poll(b)
             if b.get("id"):
                 tool_names[b["id"]] = req["tools"][-1]["name"]
 
@@ -552,95 +566,235 @@ def embers_parts(agent, since=None, until=None, relay_type=RELAY, ranges=None):
     return [(True, on)] * bool(on) + [(False, off)] * bool(off)
 
 
+#
+# Each computed change is also kept as entries, (when, part, kind, usd): part is PART_RELAY or
+# PART_RULE, kind is COST (what the part costs that would not be paid without it) or SAVED (what
+# it saves), when is the start of the request the amount belongs to. The per-part table and the
+# per-week split are sums of the entries.
+
+PART_RELAY = "relay"
+PART_RULE = "waiting rule"
+PARTS = (PART_RELAY, PART_RULE)
+COST, SAVED = "cost", "saved"
+# The causes of a cold rewrite that the waiting rule's polls would have kept warm.
+POLLED_CAUSES = (TOOL_WAIT, NOTIFICATION)
+
+
 def with_embers(reqs, prices, one_hour_s=ONE_HOUR_S, chunk_s=170, poll=None, one_hour=False):
-    """What a part that ran without Embers would have cost with it, as a change in USD.
+    """What a part that ran without Embers would have cost with it, as a change in USD: the
+    best Embers could have done, in hindsight.
 
     - An agent that already writes to the 1-hour cache (one_hour) gets nothing from Embers: the
       hook injects no rule into it, and it has the relay's cache already. It stays as it ran.
     - An agent with a cold rewrite caused by a resume would have been the relay: every 5-minute
       write is priced at the 1-hour write, and each rewrite whose gap is under the 1-hour
       lifetime reads its rewritten tokens instead of writing them (its new tail stays written).
-      Its rewrites past the hour stay, at the 1-hour price.
-    - In any other agent, a rewrite caused by a system notification is replaced by the waiting
-      rule's polls: one per chunk_s of the gap, less the request that ends the wait, at least
-      one; each reads the rewritten context and writes the poll's tail, and its output is
-      counted too.
+      Its rewrites past the hour stay, at the 1-hour price. As entries: the premium on the
+      writes that are not read instead is the cost, the rewrites read instead are the saving.
+    - In any other agent, a rewrite after a tool wait or on a system notification is replaced
+      by the waiting rule's polls: one per chunk_s of the gap, less the request that ends the
+      wait, at least one; each reads the rewritten context and writes the poll's tail, and its
+      output is counted too. The polls are the cost, the rewrite avoided the saving.
     - Every other request stays as it was.
     """
     poll = poll or {"tail_tokens": 300, "output_tokens": 150}
     d = {"relay": not one_hour and any(r["rewrite"] and r["cause"] == RESUME for r in reqs),
          "one_hour": bool(one_hour),
          "relay_1h_usd": 0.0, "relay_rewrites_read": 0, "relay_read_usd": 0.0,
-         "notifications_polled": 0, "polls": 0, "notification_usd": 0.0, "poll_usd": 0.0}
+         "notifications_polled": 0, "tool_waits_polled": 0, "polls": 0,
+         "notification_usd": 0.0, "tool_wait_usd": 0.0, "poll_usd": 0.0, "entries": []}
     for r in reqs if not one_hour else []:
         p = prices.rates(r["model"])
         if d["relay"]:
-            d["relay_1h_usd"] += p["usd"] * (p["w1"] - p["w5"]) * r["write_5m"]
+            premium = p["usd"] * (p["w1"] - p["w5"]) * r["write_5m"]
+            d["relay_1h_usd"] += premium
             if r["rewrite"] and r["gap_s"] is not None and r["gap_s"] < one_hour_s:
                 d["relay_rewrites_read"] += 1
                 d["relay_read_usd"] += p["usd"] * (p["w1"] - p["r"]) * r["rewritten"]
-        elif r["rewrite"] and r["cause"] == NOTIFICATION:
+                # (w1 - w5) W - (w1 - r) X = (w1 - w5)(W - X) - (w5 - r) X
+                premium -= p["usd"] * (p["w1"] - p["w5"]) * r["rewritten"]
+                d["entries"].append((r["start"], PART_RELAY, SAVED,
+                                     p["usd"] * (p["w5"] - p["r"]) * r["rewritten"]))
+            d["entries"].append((r["start"], PART_RELAY, COST, premium))
+        elif r["rewrite"] and r["cause"] in POLLED_CAUSES:
             n = max(1, math.ceil((r["gap_s"] or 0) / chunk_s) - 1)
-            d["notifications_polled"] += 1
+            avoided = prices.avoidable(r)
+            polls = n * p["usd"] * (p["r"] * r["rewritten"] + p["w5"] * poll["tail_tokens"]
+                                    + p["o"] * poll["output_tokens"])
+            if r["cause"] == NOTIFICATION:
+                d["notifications_polled"] += 1
+                d["notification_usd"] += avoided
+            else:
+                d["tool_waits_polled"] += 1
+                d["tool_wait_usd"] += avoided
             d["polls"] += n
-            d["notification_usd"] += prices.avoidable(r)
-            d["poll_usd"] += n * p["usd"] * (p["r"] * r["rewritten"]
-                                             + p["w5"] * poll["tail_tokens"]
-                                             + p["o"] * poll["output_tokens"])
-    d["change_usd"] = (d["relay_1h_usd"] - d["relay_read_usd"]
-                       - d["notification_usd"] + d["poll_usd"])
+            d["poll_usd"] += polls
+            d["entries"] += [(r["start"], PART_RULE, COST, polls),
+                             (r["start"], PART_RULE, SAVED, avoided)]
+    d["change_usd"] = (d["relay_1h_usd"] - d["relay_read_usd"] - d["notification_usd"]
+                       - d["tool_wait_usd"] + d["poll_usd"])
     return d
 
 
-def without_embers(reqs, prices, is_relay, lifetimes_s=(FIVE_MINUTES_S, ONE_HOUR_S)):
-    """What a part that ran with Embers would have cost without it, as a change in USD. Only
-    the relay changes: its 1-hour writes are priced at the 5-minute write, and each of its
-    requests that started between the two lifetimes after the previous request's start, and
-    read its cache, would have found a 5-minute cache gone: the prefix it read is priced as a
-    5-minute write instead of a read. A 5-minute agent is left as it ran."""
-    d = {"relay": bool(is_relay), "relay_1h_usd": 0.0, "requests_cold": 0, "cold_usd": 0.0}
+def poll_chains(reqs):
+    """The runs of consecutive requests that each made a wait in the waiting rule's form, as
+    (first, last) index pairs into reqs, a run of one included."""
+    chains, i = [], 0
+    while i < len(reqs):
+        if not reqs[i].get("poll"):
+            i += 1
+            continue
+        j = i
+        while j + 1 < len(reqs) and reqs[j + 1].get("poll"):
+            j += 1
+        chains.append((i, j))
+        i = j + 1
+    return chains
+
+
+def without_embers(reqs, prices, is_relay, lifetimes_s=(FIVE_MINUTES_S, ONE_HOUR_S),
+                   rule=False):
+    """What a part that ran with Embers would have cost without it, as a change in USD.
+
+    - The relay (is_relay): its 1-hour writes are priced at the 5-minute write (the premium is
+      the relay's cost), and each of its requests that started between the two lifetimes after
+      the previous request's start, and read its cache, would have found a 5-minute cache gone:
+      the prefix it read is priced as a 5-minute write instead of a read (the relay's saving).
+    - An agent that ran with the waiting rule (rule): each run of two or more requests that
+      each made a poll folds into one long wait. The first poll's request stays, as the one
+      blocking call; the polls after it never happen, so their prompt and output are the rule's
+      cost. The request after the run would have come at the same time, and finds the 5-minute
+      cache gone when it started more than the shorter lifetime after the first poll's request
+      started: what it read is priced as a 5-minute write instead (the rule's saving).
+    - Anything else is left as it ran.
+    """
+    d = {"relay": bool(is_relay), "relay_1h_usd": 0.0, "requests_cold": 0, "cold_usd": 0.0,
+         "rule": bool(rule and not is_relay), "chains": 0, "polls_removed": 0,
+         "polls_removed_usd": 0.0, "chains_cold": 0, "chains_cold_usd": 0.0, "entries": []}
     for r in reqs if is_relay else []:
         p = prices.rates(r["model"])
-        d["relay_1h_usd"] += p["usd"] * (p["w1"] - p["w5"]) * r["write_1h"]
+        premium = p["usd"] * (p["w1"] - p["w5"]) * r["write_1h"]
+        d["relay_1h_usd"] += premium
+        d["entries"].append((r["start"], PART_RELAY, COST, premium))
         if (r["gap_s"] is not None and lifetimes_s[0] < r["gap_s"] < lifetimes_s[1]
                 and not r["rewrite"] and r["read"] > 0):
+            cold = p["usd"] * (p["w5"] - p["r"]) * r["read"]
             d["requests_cold"] += 1
-            d["cold_usd"] += p["usd"] * (p["w5"] - p["r"]) * r["read"]
-    d["change_usd"] = d["cold_usd"] - d["relay_1h_usd"]
+            d["cold_usd"] += cold
+            d["entries"].append((r["start"], PART_RELAY, SAVED, cold))
+    for i, j in poll_chains(reqs) if d["rule"] else []:
+        if j == i:
+            continue  # one poll: the job ended within one wait, as it would have without the rule
+        d["chains"] += 1
+        for r in reqs[i + 1:j + 1]:
+            usd = prices.input_cost(r) + prices.output_cost(r)
+            d["polls_removed"] += 1
+            d["polls_removed_usd"] += usd
+            d["entries"].append((r["start"], PART_RULE, COST, usd))
+        nxt = reqs[j + 1] if j + 1 < len(reqs) else None
+        if (nxt and nxt["start"] and reqs[i]["start"] and not nxt["rewrite"] and nxt["read"] > 0
+                and (nxt["start"] - reqs[i]["start"]).total_seconds() > lifetimes_s[0]):
+            p = prices.rates(nxt["model"])
+            cold = p["usd"] * (p["w5"] - p["r"]) * nxt["read"]
+            d["chains_cold"] += 1
+            d["chains_cold_usd"] += cold
+            d["entries"].append((nxt["start"], PART_RULE, SAVED, cold))
+    d["change_usd"] = (d["cold_usd"] - d["relay_1h_usd"]
+                       + d["chains_cold_usd"] - d["polls_removed_usd"])
     return d
+
+
+WEEK_S = 7 * 86_400
+
+
+def _parts_of(entries):
+    """Per part, and in total, what it cost, what it saved and the net (saved less cost)."""
+    out = {part: {"cost_usd": 0.0, "saved_usd": 0.0} for part in PARTS + ("total",)}
+    for _, part, kind, usd in entries:
+        for key in (part, "total"):
+            out[key][f"{kind}_usd"] += usd
+    for v in out.values():
+        v["net_usd"] = v["saved_usd"] - v["cost_usd"]
+    return out
+
+
+def weeks_of(ledger, since=None, until=None):
+    """The window cut into weeks of 7 days from since (from the first request's day when since
+    is open), the last one cut at until (or after the last request); per week and per group
+    (off, on) the prompt cost measured and each part's net."""
+    times = [at for _, _, at, _ in ledger if at is not None]
+    if not times:
+        return []
+    start = since or min(times).replace(hour=0, minute=0, second=0, microsecond=0)
+    end = until or max(times)
+    count = max(1, math.ceil((end - start).total_seconds() / WEEK_S))
+    weeks = []
+    for k in range(count):
+        a = start + timedelta(seconds=k * WEEK_S)
+        b = a + timedelta(seconds=WEEK_S)
+        b = min(b, until) if until else b
+        weeks.append({"since": a, "until": b,
+                      "off": {"measured_usd": 0.0, "entries": []},
+                      "on": {"measured_usd": 0.0, "entries": []}})
+    for group, kind, at, value in ledger:
+        if at is None:
+            continue
+        k = min(int((at - start).total_seconds() // WEEK_S), count - 1)
+        w = weeks[k][group]
+        if kind == "measured":
+            w["measured_usd"] += value
+        else:
+            w["entries"].append(value)
+    out = []
+    for w in weeks:
+        row = {"since": w["since"].isoformat(), "until": w["until"].isoformat()}
+        for group in ("off", "on"):
+            parts = _parts_of(w[group]["entries"])
+            row[group] = {"measured_usd": w[group]["measured_usd"],
+                          **{part: parts[part]["net_usd"] for part in PARTS + ("total",)}}
+        out.append(row)
+    return out
 
 
 def savings(agents, prices, cfg, since=None, until=None, relay_type=RELAY, ranges=None):
     """The --savings table: per group (off, on) its subagents and requests, its prompt cost
-    measured and computed, what Embers saved, and the parts of the computed change.
+    measured and computed, what Embers saved, the parts of the computed change, the same per
+    part of Embers (the relay, the waiting rule) as cost, saving and net, and per week.
 
-    What it cannot price pulls both ways: rewrites the waiting rule prevented, and cold resumes
-    the guide replaced with fresh agents, leave nothing to price and make the real saving
-    larger; polls kept up past the break-even of docs/math.md section 3 are priced the same in
-    both cells and make it smaller. So the on column's saving is no bound either way."""
+    What it cannot price pulls both ways: cold resumes the guide replaced with fresh agents
+    leave nothing to price and make the real saving larger; poll chains the agent would have
+    made without the rule are credited to the rule, as are the rewrites they avoided. So the on
+    column's saving is no bound either way."""
     lifetimes = (cfg["ttl"]["five_minutes_s"], cfg["ttl"]["one_hour_s"])
     groups = {
         "off": {"agents": 0, "requests": 0, "measured_usd": 0.0, "change_usd": 0.0,
                 "one_hour_agents": 0,
                 "would_be_relays": 0, "relay_1h_usd": 0.0, "relay_rewrites_read": 0,
-                "relay_read_usd": 0.0, "notifications_polled": 0, "polls": 0,
-                "notification_usd": 0.0, "poll_usd": 0.0},
+                "relay_read_usd": 0.0, "notifications_polled": 0, "tool_waits_polled": 0,
+                "polls": 0, "notification_usd": 0.0, "tool_wait_usd": 0.0, "poll_usd": 0.0},
         "on": {"agents": 0, "requests": 0, "measured_usd": 0.0, "change_usd": 0.0,
                "with_rule": 0, "without_rule": 0, "relays": 0, "relay_1h_usd": 0.0,
-               "requests_cold": 0, "cold_usd": 0.0},
+               "requests_cold": 0, "cold_usd": 0.0, "chains": 0, "polls_removed": 0,
+               "polls_removed_usd": 0.0, "chains_cold": 0, "chains_cold_usd": 0.0},
     }
+    entries = {"off": [], "on": []}
+    ledger = []  # (group, "measured" or "part", when, usd or entry), for the weeks
     for agent in agents:
         is_relay = agent["type"] == relay_type
         # the hook decides per agent, at its start: one 1-hour write makes it a 1-hour agent
         one_hour = any(r["write_1h"] > 0 for r in agent["requests"])
         for on, reqs in embers_parts(agent, since, until, relay_type, ranges):
-            g = groups["on" if on else "off"]
+            group = "on" if on else "off"
+            g = groups[group]
             g["agents"] += 1
             g["requests"] += len(reqs)
-            g["measured_usd"] += sum(prices.input_cost(r) for r in reqs)
+            for r in reqs:
+                usd = prices.input_cost(r)
+                g["measured_usd"] += usd
+                ledger.append((group, "measured", r["start"], usd))
             if on:
-                d = without_embers(reqs, prices, is_relay, lifetimes)
-                g["with_rule"] += agent["embers_rule"]
+                d = without_embers(reqs, prices, is_relay, lifetimes, agent["embers_rule"])
+                g["with_rule"] += agent["embers_rule"] and not is_relay
                 # on by date alone: neither the relay nor marked by the rule
                 g["without_rule"] += not (is_relay or agent["embers_rule"])
                 g["relays"] += d["relay"]
@@ -649,17 +803,20 @@ def savings(agents, prices, cfg, since=None, until=None, relay_type=RELAY, range
                                 one_hour)
                 g["would_be_relays"] += d["relay"]
                 g["one_hour_agents"] += d["one_hour"]
+            entries[group] += d["entries"]
+            ledger += [(group, "part", e[0], e) for e in d["entries"]]
             for key, value in d.items():
-                if key not in ("relay", "one_hour"):
+                if key not in ("relay", "one_hour", "rule", "entries"):
                     g[key] += value
     off, on = groups["off"], groups["on"]
     off["without_usd"] = off["measured_usd"]
     off["with_usd"] = off["measured_usd"] + off["change_usd"]
     on["with_usd"] = on["measured_usd"]
     on["without_usd"] = on["measured_usd"] + on["change_usd"]
-    for g in (off, on):
+    for group, g in groups.items():
         g["saved_usd"] = g["without_usd"] - g["with_usd"]
         g["saved_share"] = g["saved_usd"] / g["without_usd"] if g["without_usd"] else None
+        g["parts"] = _parts_of(entries[group])
     return {
         "since": since.isoformat() if since else None,
         "until": until.isoformat() if until else None,
@@ -668,6 +825,7 @@ def savings(agents, prices, cfg, since=None, until=None, relay_type=RELAY, range
                       for a, b in ranges or []],
         "relay_type": relay_type,
         "off": off, "on": on,
+        "weeks": weeks_of(ledger, since, until),
     }
 
 
@@ -762,6 +920,45 @@ def _saved(g):
     return f"{_usd(g['saved_usd'])} {share}"
 
 
+def _n(count, noun):
+    return f"{count:,} {noun}{'' if count == 1 else 's'}"
+
+
+def _net(x):
+    return f"{'+' if x >= 0.005 else '-' if x <= -0.005 else ''}${abs(x):,.2f}"
+
+
+def _parts_table(parts, notes):
+    """One row per part of Embers, then the total: cost, saving, net, and a note."""
+    rows = [("part", "cost", "saved", "net", "")]
+    for part in PARTS + ("total",):
+        p = parts[part]
+        rows.append((part, _usd(p["cost_usd"]), _usd(p["saved_usd"]), _net(p["net_usd"]),
+                     notes.get(part, "")))
+    w = [max(len(r[i]) for r in rows) for i in range(4)]
+    return [f"  {a:<{w[0]}}  {b:>{w[1]}}  {c:>{w[2]}}  {d:>{w[3]}}  {e}".rstrip()
+            for a, b, c, d, e in rows]
+
+
+def _weeks_table(weeks):
+    """Per week: per group, the prompt cost measured and each part's net."""
+    if not weeks:
+        return ["  no requests in the window"]
+    head = ("week", "on: measured", PART_RELAY, PART_RULE, "total",
+            "off: measured", PART_RELAY, PART_RULE, "total")
+    rows = [head]
+    for wk in weeks:
+        label = f"{wk['since'][:10]} .. {wk['until'][:10]}"
+        cells = [label]
+        for group in ("on", "off"):
+            g = wk[group]
+            cells += [_usd(g["measured_usd"])] + [_net(g[k]) for k in PARTS + ("total",)]
+        rows.append(tuple(cells))
+    w = [max(len(r[i]) for r in rows) for i in range(len(head))]
+    return ["  " + f"{r[0]:<{w[0]}}" + "".join(f"  {c:>{wi}}" for c, wi in zip(r[1:], w[1:]))
+            for r in rows]
+
+
 def render_savings(s, unknown_models=(), unreadable=0):
     """The two-by-two table, what makes up each computed cell, and what the model cannot see."""
     off, on = s["off"], s["on"]
@@ -786,38 +983,47 @@ def render_savings(s, unknown_models=(), unreadable=0):
     widths = [max(len(r[i]) for r in rows) for i in range(3)]
     out = [f"window {since} .. {until}; Embers on: {how}", ""]
     out.extend(f"{a:<{widths[0]}}  {b:>{widths[1]}}  {c:>{widths[2]}}" for a, b, c in rows)
+    on_notes = {
+        PART_RELAY: f"{_n(on['relays'], 'relay')}: 1-hour writes against "
+                    f"{_n(on['requests_cold'], 'request')} after a gap of 5 to 60 minutes",
+        PART_RULE: f"{_n(on['with_rule'], 'subagent')} with the rule: "
+                   f"{_n(on['chains'], 'poll chain')} folded, {_n(on['polls_removed'], 'poll')} "
+                   f"gone, {_n(on['chains_cold'], 'wait')} past 5 minutes",
+    }
+    off_notes = {
+        PART_RELAY: f"{_n(off['would_be_relays'], 'subagent')} sent work back: 1-hour writes "
+                    f"against {_n(off['relay_rewrites_read'], 'rewrite')} under an hour",
+        PART_RULE: f"{_n(off['tool_waits_polled'], 'tool wait')} and "
+                   f"{_n(off['notifications_polled'], 'notification')} that went cold: "
+                   f"{_n(off['polls'], 'poll')}",
+    }
+    out += ["", "Embers on, each part undone:"]
+    out += _parts_table(on["parts"], on_notes)
+    if s["detection"] == "dates":
+        out.append(f"  {_n(on['without_rule'], 'subagent')} on by date alone, neither the relay "
+                   "nor with the rule in their transcript, left as they ran")
+    out += ["", "Embers off, the best Embers could have done in hindsight:"]
+    out += _parts_table(off["parts"], off_notes)
+    if off["one_hour_agents"]:
+        out.append(f"  {_n(off['one_hour_agents'], 'subagent')} already on a 1-hour cache, left "
+                   "as they ran")
+    out += ["", "Net saved per week, saved less cost (the last week may be short):"]
+    out += _weeks_table(s["weeks"])
     out += [
         "",
-        "Embers off, computed with Embers:",
-        f"  {off['would_be_relays']:,} subagents sent work back would have been the relay: "
-        f"{_usd(off['relay_1h_usd'])} more for 1-hour writes, "
-        f"{_usd(off['relay_read_usd'])} less as {off['relay_rewrites_read']:,} rewrites under "
-        "an hour read their cache",
-        f"  {off['notifications_polled']:,} rewrites on a system notification polled instead: "
-        f"{_usd(off['notification_usd'])} less in rewrites, {_usd(off['poll_usd'])} more for "
-        f"{off['polls']:,} polls",
-        "Embers on, computed without Embers:",
-        f"  {on['relays']:,} relays: {_usd(on['relay_1h_usd'])} less with 5-minute writes, "
-        f"{_usd(on['cold_usd'])} more as {on['requests_cold']:,} requests after a gap of 5 to "
-        "60 minutes rewrite their cache",
-        f"  {on['with_rule']:,} subagents with the waiting rule, left as they ran",
-    ]
-    if s["detection"] == "dates":
-        out.append(f"  {on['without_rule']:,} subagents on by date alone, neither the relay nor "
-                   "with the rule in their transcript, left as they ran")
-    if off["one_hour_agents"]:
-        out.insert(out.index("Embers on, computed without Embers:"),
-                   f"  {off['one_hour_agents']:,} subagents already on a 1-hour cache, left as "
-                   "they ran")
-    out += [
-        "What it cannot see, pulling opposite ways:",
-        "  - rewrites the waiting rule prevented in 5-minute subagents, and cold resumes the guide",
-        "    replaced with fresh agents, make the real saving larger;",
-        "  - polls the waiting rule kept up past the break-even, where letting the cache go cold",
-        "    costs less (docs/math.md, section 3), make it smaller;",
-        "  - the off column's computed cell assumes the relay is picked exactly where work came",
-        "    back, and nowhere else.",
-        "(prompt side only, at list prices; until is exclusive; times are UTC)",
+        "Not priced: the guide's advice to start a fresh agent rather than resume a cold one; a",
+        "  resume that did not happen leaves nothing in the transcripts. It makes the real saving",
+        "  larger.",
+        "What else it cannot see, pulling opposite ways:",
+        "  - the on column credits the rule with every poll chain in an agent that had it, though",
+        "    agents polled long jobs before Embers too; where one would have polled anyway, the",
+        "    rule neither cost nor saved what its row says;",
+        "  - the on column folds only chains in the rule's form; a wait in another form that the",
+        "    rule kept warm is not credited, which makes the real saving larger;",
+        "  - the off column picks the relay exactly where work came back, and polls every wait",
+        "    that went cold however long, as the rule does, past the break-even of",
+        "    docs/math.md section 3 included.",
+        "(prompt side only, at list prices, and the polls' output; until is exclusive; UTC)",
     ]
     if unknown_models:
         out.append("priced at the default model, not in the price file: "

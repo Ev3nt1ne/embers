@@ -129,6 +129,14 @@ install day, held the rule, and 9 after it ran without the hook. Five of those w
 the day before the install; four were `web-fetch` agents, which get no hook (see
 [limits.md](limits.md)).
 
+The table above was read with the tool as it was on 2026-11-26, which left the subagents with
+the waiting rule as they ran. The tool now prices the rule too, by folding its poll chains (see
+[Did Embers save you money?](#did-embers-save-you-money)). The same command, run on 2026-12-14,
+gives the on column $325.33 without Embers and a saving of $14.42, 4.4%: the relay +$10.21 as
+above, and the waiting rule +$4.21, 27 poll chains whose 63 later polls would not have run
+($1.41), against 16 waits past 5 minutes that would have gone cold ($5.61). The off column is
+unchanged: none of its rewrites came after a tool wait.
+
 ## Measure your own
 
 [tools/rewrites.py](../tools/rewrites.py) counts the cold rewrites in your own subagent transcripts
@@ -229,43 +237,64 @@ A measured cell is the prompt side of every request in the window as it ran: unc
 cache reads and cache writes, at list prices from [config/prices.toml](../config/prices.toml),
 each request at its own model. A computed cell prices the same requests the other way:
 
-- *Off, computed with Embers.* A subagent with a cold rewrite on a resume would have been the
-  relay. All its writes are priced at the 1-hour write, and each of its rewrites less than an
-  hour after the previous request's start reads the tokens it wrote again; its new tail is still
-  written. Its rewrites past the hour stay. In any other subagent, a rewrite on a system
-  notification is replaced by the waiting rule's polls: one per `chunk_s` of the gap (170 s),
-  less the request that ends the wait, at least one. Each poll reads the context and writes the
-  `[poll]` tail; its output is counted too. Every other request stays as it ran, a rewrite after
-  a long request included. A subagent that already writes to the 1-hour cache, such as an agent
-  of your own with `cacheTtl: 1h`, stays as it ran: Embers gives it nothing.
-- *On, computed without Embers.* The relay's 1-hour writes are priced at the 5-minute write.
-  Each relay request that started between 5 minutes and an hour after the previous request's
-  start, and read its cache, would have found a 5-minute cache gone: what it read is priced as a
-  5-minute write. Every other subagent is left as it ran: those with the waiting rule, and
-  with `--embers-on` those counted on by date without it.
+- *Off, computed with Embers: the best Embers could have done, in hindsight.* A subagent with a
+  cold rewrite on a resume would have been the relay. All its writes are priced at the 1-hour
+  write, and each of its rewrites less than an hour after the previous request's start reads the
+  tokens it wrote again; its new tail is still written. Its rewrites past the hour stay. In any
+  other subagent, a rewrite after a tool wait or on a system notification is replaced by the
+  waiting rule's polls: one per `chunk_s` of the gap (170 s), less the request that ends the
+  wait, at least one. Each poll reads the context and writes the `[poll]` tail; its output is
+  counted too. Every other request stays as it ran, a rewrite after a long request included. A
+  subagent that already writes to the 1-hour cache, such as an agent of your own with
+  `cacheTtl: 1h`, stays as it ran: Embers gives it nothing.
+- *On, computed without Embers: each part undone.* The relay's 1-hour writes are priced at the
+  5-minute write. Each relay request that started between 5 minutes and an hour after the
+  previous request's start, and read its cache, would have found a 5-minute cache gone: what it
+  read is priced as a 5-minute write. In a subagent with the waiting rule, each run of two or
+  more requests that each waited in the rule's form (a Bash `until …; do sleep` loop) folds into
+  one long wait: the first poll's request stays, as the one blocking call, and the polls after
+  it never happen, prompt and output. The request after the run would have come at the same
+  time; when it started more than 5 minutes after the first poll's request began, it finds the
+  cache gone, and what it read is priced as a 5-minute write. Every other subagent is left as
+  it ran, with `--embers-on` those counted on by date without the rule.
 
-Under the table, a few lines give the parts of each computed cell: the subagents that would
-have been the relay, with what their 1-hour writes add and their warm resumes save; the
-notifications polled instead; any subagents already on a 1-hour cache; the relays, with what
-5-minute writes save and what their late requests would have cost cold; the subagents with the
-rule and, by date, those without it. `--json` carries the same figures and parts.
+Under the table, one small table per column gives each part of Embers, the relay and the
+waiting rule, with what it cost, what it saved and the net, then their total, which is the
+column's *Embers saved*:
+
+| Part | Cost | Saved |
+|---|---|---|
+| on: relay | the 1-hour premium on its writes | its late requests, which a 5-minute cache would have rewritten |
+| on: waiting rule | the polls after the first in each chain | the chains' next requests, which one long wait would have left cold |
+| off: relay | the 1-hour premium on the writes it does not read instead | the rewrites under an hour, read instead |
+| off: waiting rule | the polls | the rewrites after a tool wait or a notification |
+
+A note beside each row counts what it priced. Then the same nets week by week, 7 days from
+`--since` (from the first request's day when `--since` is left out), with each column's
+measured cost beside them, to see whether one week drives the result. Each amount falls in the
+week its request started. `--json` carries the same figures, the parts (`parts`) and the weeks
+(`weeks`).
 
 **How to read it.**
 
 - Read each column's *Embers saved* row on its own. The two columns are different subagents
   doing different work, so their costs are not comparable with each other.
-- The on column's saving is no bound either way: two effects the transcripts cannot show pull
-  opposite ways. The rewrites the waiting rule prevented in 5-minute subagents (a subagent that
-  kept its cache warm shows no rewrite to price) and the cold resumes the guide replaced with
-  fresh agents make the real saving larger. The polls the rule kept up past the break-even of
-  [math.md](math.md#3-waiting-on-a-tool), where letting the cache go cold costs less, make it
-  smaller. The tool prices those polls the same in both cells, since agents polled long jobs
-  before Embers too.
-- The off column's computed cell assumes the relay is picked exactly where work comes back, and
-  nowhere else. A relay picked for one-shot work pays the 1-hour write for nothing, so the real
-  saving there may be smaller.
+- One part stays unpriced: the guide's advice to start a fresh agent rather than resume a cold
+  one. A resume that did not happen leaves nothing in the transcripts; it makes the real saving
+  larger.
+- The on column's saving is no bound either way. The waiting rule's row credits the rule with
+  every poll chain in a subagent that had it, though agents polled long jobs before Embers too:
+  where one would have polled anyway, the rule neither cost nor saved what the row says. A wait
+  in another form than the rule's, which the rule kept warm, is not credited, which makes the
+  real saving larger. The relay's row counts each late return as a cold resume of the same
+  agent; a main session that would have started a fresh agent instead would have paid less.
+- The off column is the best Embers could have done: the relay picked exactly where work came
+  back, and nowhere else, and every wait that went cold polled, however long, as the rule does,
+  past the break-even of [math.md](math.md#3-waiting-on-a-tool) included. A relay picked for
+  one-shot work pays the 1-hour write for nothing, so the real saving there may be smaller.
 - A negative saving means Embers cost that group more than it saved.
-- Prompt side only, at list prices; the polls' output is the one output cost counted. On a
+- Prompt side only, at list prices; the polls' output, added or taken away, is the one output
+  cost counted. On a
   subscription, the dollars stand for weight against your usage limit.
 
 ## Recompute the thresholds

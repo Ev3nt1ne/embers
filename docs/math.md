@@ -272,42 +272,74 @@ two ways, or not at all.
   The second form is section 2's comparison on the agent's real gaps: the premium on its
   ordinary writes against the rewrites it avoids. A rewrite past the hour stays, at w1, and pays
   the premium too.
-- *In any other subagent, a rewrite on a system notification is replaced by the waiting rule's
-  polls.* A wait of g seconds, polled every T = 170 s, takes ⌈g/T⌉ chunks; the request that ends
-  the last one is the request that was the rewrite, now reading its cache, so it is no extra
-  poll. Each poll costs section 3's `r C + w5 t + o y`, with C taken as X:
+- *In any other subagent, a rewrite after a tool wait or on a system notification is replaced
+  by the waiting rule's polls.* A wait of g seconds, polled every T = 170 s, takes ⌈g/T⌉ chunks;
+  the request that ends the last one is the request that was the rewrite, now reading its cache,
+  so it is no extra poll. Each poll costs section 3's `r C + w5 t + o y`, with C taken as X:
 
   ```
   n = max(1, ⌈g/T⌉ − 1)        Δ = n (r X + w5 t + o y) − (w5 − r) X
   ```
 
 - *Everything else stays as it ran.* A rewrite after a long request cannot be avoided on a
-  5-minute cache. A rewrite after a tool wait might have been avoided by the waiting rule, so
-  leaving it in understates the saving. A subagent that already writes to the 1-hour cache
-  stays whole, Δ = 0: the hook gives it no rule, and it has the relay's cache already.
+  5-minute cache. A subagent that already writes to the 1-hour cache stays whole, Δ = 0: the
+  hook gives it no rule, and it has the relay's cache already.
 
-The assumption that carries this column: the relay is picked exactly for the subagents that were
-sent work back, and for no other. A relay picked for one-shot work pays `(w1 − w5) W` for
-nothing.
+This column is the best Embers could have done, in hindsight: the relay picked exactly for the
+subagents that were sent work back, and for no other, and every wait that went cold polled,
+however long. A relay picked for one-shot work pays `(w1 − w5) W` for nothing, and a wait past
+section 3's wait* costs more in polls than it saves.
 
-**With Embers, computed without it (inference; the on column).** Only relays change. Their 1-hour
-writes move to the 5-minute price, and each request that came between the two lifetimes after
-the previous request's start, was not itself a rewrite, and read its cache, would have found a
-5-minute cache gone. What it read is what it would have written again:
+**With Embers, computed without it (inference; the on column).** Each part of Embers is undone.
 
-```
-Δ = (w5 − r) Σ R  −  (w1 − w5) W1        the sum over relay requests with 300 s < g < 3600 s
-```
+- *The relay.* Its 1-hour writes move to the 5-minute price, and each request that came between
+  the two lifetimes after the previous request's start, was not itself a rewrite, and read its
+  cache, would have found a 5-minute cache gone. What it read is what it would have written
+  again:
 
-Every other subagent stays as it ran, with the waiting rule or, by date, without it. What the
-transcripts cannot show pulls both ways, so this column's saving is no bound either way. A
-rewrite the rule prevented leaves nothing to price, nor does a cold resume the guide replaced
-with a fresh agent: both make the real saving larger. Polls kept up past section 3's wait*
-cost more than letting the cache go cold, and they are priced the same in both cells, since
-agents polled long jobs before Embers too: they make the real saving smaller. The column also
-counts each late return to a relay as a cold resume of the same agent; a main session that
+  ```
+  Δ = (w5 − r) Σ R  −  (w1 − w5) W1        the sum over relay requests with 300 s < g < 3600 s
+  ```
+
+- *The waiting rule.* In a subagent that had it, a chain is a run of k ≥ 2 consecutive requests
+  that each made a wait in the rule's form (a Bash `until …; do sleep` loop). Without the rule
+  the chain is one long wait: its first request stays, as the one blocking call, and the k − 1
+  polls after it never happen. The request after the chain, N, comes at the same time; with
+  s_1 the first poll request's start, it finds the cache gone when `s_N − s_1` passes the 5-minute
+  lifetime, and writes what it read. With P_i the prompt cost of a vanished poll and Y_i its
+  output:
+
+  ```
+  Δ = [s_N − s_1 > 300 s] (w5 − r) R_N  −  Σ_(i=2..k) (P_i + o Y_i)
+  ```
+
+  A run of one poll is left as it ran: the job ended within one wait, as it would have without
+  the rule.
+- *Everything else stays as it ran*, with `--embers-on` the subagents counted on by date without
+  the rule.
+
+What the transcripts cannot show pulls both ways, so this column's saving is no bound either
+way. A cold resume the guide replaced with a fresh agent leaves nothing to price, and makes the
+real saving larger; so does a wait in another form than the rule's, which the rule kept warm.
+The rule's term credits every chain to the rule, though agents polled long jobs before Embers
+too: where an agent would have polled anyway, the rule neither cost nor saved that chain. The
+relay's term counts each late return as a cold resume of the same agent; a main session that
 would have started a fresh agent instead (section 1) would have paid less, and the relay saved
 less.
+
+**Per part and per week.** Each column's Δ splits by part, and each part into a cost and a
+saving, each amount dated by the start of its request:
+
+| Part | Cost | Saving |
+|---|---|---|
+| on: relay | `(w1 − w5) W1` | `(w5 − r) Σ R` |
+| on: waiting rule | `Σ (P_i + o Y_i)` | `(w5 − r) R_N`, for the chains past 300 s |
+| off: relay | `(w1 − w5)(W − X<)` | `(w5 − r) X<` |
+| off: waiting rule | `n (r X + w5 t + o y)` | `(w5 − r) X` |
+
+The off column's relay uses the second form of its Δ above. A part's net is its saving less its
+cost, and the nets of the two parts add up to the column's saving. The tool sums the same
+amounts by the week their request started.
 
 **Saved.** Per column, without minus with: `−Δ` in the off column, `Δ` in the on column; the
 share is the saving over the cost without Embers. The two columns are different subagents doing

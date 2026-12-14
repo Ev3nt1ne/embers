@@ -724,6 +724,49 @@ def notification_agent(gap=501):
             req(17 + gap, 0, 201_000)]
 
 
+POLL_INPUT = {"command": "timeout 170 bash -c 'until test -f /tmp/secret.done; do sleep 15; "
+                         "done'; echo rc=$?", "timeout": 200000}
+
+
+def poll_agent(polls=3, every=175):
+    # an agent with the rule: a request that starts a job, then `polls` requests that each wait
+    # in the rule's form, `every` s apart; the request after them reads the whole context
+    steps = [req(10, 0, 40_000), tool_result(16), req(17, 40_000, 160_000, tool_input=POLL_INPUT)]
+    t, context = 17, 200_000
+    for _ in range(polls - 1):
+        t += every
+        steps += [tool_result(t - 1), req(t, context, 300, tool_input=POLL_INPUT)]
+        context += 300
+    t += every
+    return steps + [tool_result(t - 1), req(t, context, 1_000, tool=False)]
+
+
+class Polls(unittest.TestCase):
+    def setUp(self):
+        self.fx = Fixture()
+
+    def tearDown(self):
+        self.fx.close()
+
+    def test_a_wait_in_the_rules_form_is_a_poll(self):
+        steps = [req(10, 0, 40_000, tool_input=POLL_INPUT), tool_result(16),
+                 req(17, 40_000, 1_000, tool_input={"command": "sleep 15; tail -3 log"}),
+                 tool_result(20),
+                 req(21, 41_000, 1_000, tool="Grep", tool_input=POLL_INPUT), tool_result(22),
+                 req(23, 42_000, 1_000, tool=False)]
+        reqs = rw.read_agent(self.fx.agent("a1", steps))["requests"]
+        self.assertEqual([r["poll"] for r in reqs], [True, False, False, False])
+
+    def test_the_command_is_never_kept(self):
+        self.fx.agent("a1", poll_agent(), extra=[hook_context()])
+        agent = rw.read_agent(next(self.fx.root.glob("**/agent-a1.jsonl")))
+        self.assertNotIn("secret.done", json.dumps(agent, default=str))
+        for args in (["--json"], ["--detail"], ["--savings"], ["--savings", "--json"]):
+            with self.subTest(args=args):
+                _, out = self.fx.run(*args)
+                self.assertNotIn("secret.done", out)
+
+
 class Detection(unittest.TestCase):
     def setUp(self):
         self.fx = Fixture()
@@ -875,11 +918,35 @@ class Counterfactual(unittest.TestCase):
         self.assertEqual((off["would_be_relays"], off["notifications_polled"]), (0, 0))
         self.assertEqual(off["change_usd"], 0.0)
 
+    def test_a_tool_wait_rewrite_is_polled_instead(self):
+        # the 12-minute tool call: gap 726 s from the call's request, ceil(727 / 170) - 1 = 4
+        # polls, each reading the 130k rewritten (160k cached, 30k read), the rewrite avoided
+        reqs = self.reqs(tool_wait_agent())
+        self.assertEqual([r["cause"] for r in reqs if r["rewrite"]], [rw.TOOL_WAIT])
+        d = self.with_embers(tool_wait_agent())
+        self.assertEqual((d["tool_waits_polled"], d["notifications_polled"], d["polls"]),
+                         (1, 0, 4))
+        self.assertAlmostEqual(d["tool_wait_usd"], (W5 - R) * 130_000 * USD)
+        self.assertAlmostEqual(d["poll_usd"], 4 * (R * 130_000 + W5 * 300 + O * 150) * USD)
+        self.assertAlmostEqual(d["change_usd"], d["poll_usd"] - d["tool_wait_usd"])
+        self.assertEqual(sorted((e[1], e[2]) for e in d["entries"]),
+                         [(rw.PART_RULE, rw.COST), (rw.PART_RULE, rw.SAVED)])
+
+    def test_the_relays_entries_split_the_change_into_premium_and_rewrites_read(self):
+        # (w1 - w5) W - (w1 - r) X = (w1 - w5)(W - X) - (w5 - r) X
+        d = self.with_embers(resume_agent())
+        cost = sum(e[3] for e in d["entries"] if e[2] == rw.COST)
+        saved = sum(e[3] for e in d["entries"] if e[2] == rw.SAVED)
+        self.assertAlmostEqual(cost, (W1 - W5) * (401_000 - 200_000) * USD)
+        self.assertAlmostEqual(saved, (W5 - R) * 200_000 * USD)
+        self.assertAlmostEqual(cost - saved, d["change_usd"])
+        self.assertEqual({e[1] for e in d["entries"]}, {rw.PART_RELAY})
+
     def test_other_rewrites_stay(self):
         long_request = [req(10, 0, 40_000), tool_result(16),
                         req(17, 40_000, 120_000, took=420), tool_result(17 + 420.4),
                         req(17 + 421, 30_000, 131_000)]
-        for steps in (tool_wait_agent(), long_request, warm_agent()):
+        for steps in (long_request, warm_agent()):
             with self.subTest(causes=[r["cause"] for r in self.reqs(steps) if r["rewrite"]]):
                 self.assertEqual(self.with_embers(steps)["change_usd"], 0.0)
 
@@ -916,6 +983,52 @@ class Counterfactual(unittest.TestCase):
     def test_a_5_minute_agent_with_embers_is_left_as_it_ran(self):
         d = rw.without_embers(self.reqs(notification_agent()), self.prices, False)
         self.assertEqual((d["change_usd"], d["requests_cold"]), (0.0, 0))
+
+    def test_without_the_rule_a_poll_chain_folds_into_one_wait_that_goes_cold(self):
+        # polls at 17, 192 and 367 s; the request after them at 542 s, 525 s after the first
+        # poll's request began: the two later polls go, and the request after finds the cache
+        # gone, writing the 200.6k it read
+        reqs = self.reqs(poll_agent(3, 175))
+        self.assertEqual([r["poll"] for r in reqs], [False, True, True, True, False])
+        self.assertFalse(any(r["rewrite"] for r in reqs))
+        d = rw.without_embers(reqs, self.prices, False, rule=True)
+        self.assertEqual((d["chains"], d["polls_removed"], d["chains_cold"]), (1, 2, 1))
+        removed = sum(self.prices.input_cost(r) + self.prices.output_cost(r) for r in reqs[2:4])
+        self.assertAlmostEqual(removed, (6 + R * (200_000 + 200_300) + W5 * 600 + O * 200) * USD)
+        self.assertAlmostEqual(d["polls_removed_usd"], removed)
+        self.assertAlmostEqual(d["chains_cold_usd"], (W5 - R) * 200_600 * USD)
+        self.assertAlmostEqual(d["change_usd"], d["chains_cold_usd"] - removed)
+        self.assertEqual(sorted((e[1], e[2]) for e in d["entries"]),
+                         [(rw.PART_RULE, rw.COST)] * 2 + [(rw.PART_RULE, rw.SAVED)])
+
+    def test_a_short_chain_only_loses_its_polls(self):
+        # polls at 17 and 117 s, the request after at 217 s: under 5 minutes, still warm
+        reqs = self.reqs(poll_agent(2, 100))
+        d = rw.without_embers(reqs, self.prices, False, rule=True)
+        self.assertEqual((d["chains"], d["polls_removed"], d["chains_cold"]), (1, 1, 0))
+        self.assertAlmostEqual(d["change_usd"], -(self.prices.input_cost(reqs[2])
+                                                  + self.prices.output_cost(reqs[2])))
+
+    def test_a_single_poll_or_an_agent_without_the_rule_is_left_as_it_ran(self):
+        for steps, rule, relay in ((poll_agent(1, 400), True, False),
+                                   (poll_agent(3, 175), False, False),
+                                   (poll_agent(3, 175), True, True)):
+            with self.subTest(polls=sum(s.get("tool_input") == POLL_INPUT for s in steps),
+                              rule=rule, relay=relay):
+                d = rw.without_embers(self.reqs(steps), self.prices, relay, rule=rule)
+                self.assertEqual((d["chains"], d["polls_removed_usd"], d["chains_cold_usd"]),
+                                 (0, 0.0, 0.0))
+
+    def test_a_chain_at_the_end_loses_its_polls_and_nothing_goes_cold(self):
+        reqs = self.reqs(poll_agent(3, 175))[:-1]
+        d = rw.without_embers(reqs, self.prices, False, rule=True)
+        self.assertEqual((d["chains"], d["polls_removed"], d["chains_cold"]), (1, 2, 0))
+
+    def test_poll_chains(self):
+        flags = [False, True, True, False, True, False, True, True, True]
+        self.assertEqual(rw.poll_chains([{"poll": f} for f in flags]),
+                         [(1, 2), (4, 4), (6, 8)])
+        self.assertEqual(rw.poll_chains([]), [])
 
 
 class SavingsTable(unittest.TestCase):
@@ -980,49 +1093,111 @@ class SavingsTable(unittest.TestCase):
                          [usd(s["off"]["saved_usd"]), f"{s['off']['saved_share']:.1%}",
                           usd(s["on"]["saved_usd"]), f"{s['on']['saved_share']:.1%}"])
         self.assertEqual(row("subagents"), ["2", "2"])
-        self.assertIn("What it cannot see", out)
         text = " ".join(line.strip() for line in lines)
-        self.assertIn("cold resumes the guide replaced with fresh agents, make the real saving "
-                      "larger", text)
-        self.assertIn("polls the waiting rule kept up past the break-even", text)
-        self.assertIn("make it smaller", text)
+        self.assertIn("Not priced: the guide's advice to start a fresh agent rather than resume "
+                      "a cold one", text)
+        self.assertIn("What else it cannot see", text)
+        self.assertIn("agents polled long jobs before Embers too", text)
+        self.assertIn("past the break-even of docs/math.md section 3", text)
         self.assertNotIn("lower bound", out)
 
-    def test_the_part_lines_print_the_json_figures(self):
-        # every part nonzero and distinct: a would-be relay, a notification polled, a relay with
-        # a late request, a 5-minute agent with the rule
+    def every_part(self):
+        # every part nonzero: a would-be relay, a notification and a tool wait polled, a relay
+        # with a late request, an agent with the rule whose poll chain folds and goes cold
         self.two_groups()
         self.fx.agent("off3", notification_agent(1001))
+        self.fx.agent("off4", [dict(s, at=s["at"] + 50) for s in tool_wait_agent()])
+        self.fx.agent("on3", [dict(s, at=s["at"] + 86_400) for s in poll_agent(4, 175)],
+                      extra=[hook_context()])
+
+    def test_the_parts_add_up_to_each_columns_saving(self):
+        self.every_part()
         s = self.fx.summary("--savings")["savings"]
         off, on = s["off"], s["on"]
+        self.assertEqual((off["notifications_polled"], off["tool_waits_polled"]), (1, 1))
+        self.assertEqual((on["chains"], on["polls_removed"], on["chains_cold"]), (1, 3, 1))
+        self.assertEqual(on["with_rule"], 2)
+        p = on["parts"]
+        self.assertAlmostEqual(p["relay"]["cost_usd"], on["relay_1h_usd"])
+        self.assertAlmostEqual(p["relay"]["saved_usd"], on["cold_usd"])
+        self.assertAlmostEqual(p["waiting rule"]["cost_usd"], on["polls_removed_usd"])
+        self.assertAlmostEqual(p["waiting rule"]["saved_usd"], on["chains_cold_usd"])
+        p = off["parts"]
+        self.assertAlmostEqual(p["relay"]["net_usd"], off["relay_read_usd"] - off["relay_1h_usd"])
+        self.assertAlmostEqual(p["waiting rule"]["cost_usd"], off["poll_usd"])
+        self.assertAlmostEqual(p["waiting rule"]["saved_usd"],
+                               off["notification_usd"] + off["tool_wait_usd"])
+        for g in (off, on):
+            parts = g["parts"]
+            for part in ("relay", "waiting rule"):
+                self.assertNotEqual(parts[part]["cost_usd"], 0.0)
+                self.assertNotEqual(parts[part]["saved_usd"], 0.0)
+            for key in ("cost_usd", "saved_usd", "net_usd"):
+                self.assertAlmostEqual(parts["total"][key],
+                                       parts["relay"][key] + parts["waiting rule"][key])
+            self.assertAlmostEqual(parts["total"]["net_usd"], g["saved_usd"])
+
+    def test_the_part_rows_print_the_json_figures(self):
+        self.every_part()
+        s = self.fx.summary("--savings")["savings"]
         _, out = self.fx.run("--savings")
-        usd = lambda x: f"${x:,.2f}"  # noqa: E731
-        expected = [
-            f"  {off['would_be_relays']} subagents sent work back would have been the relay: "
-            f"{usd(off['relay_1h_usd'])} more for 1-hour writes, {usd(off['relay_read_usd'])} "
-            f"less as {off['relay_rewrites_read']} rewrites under an hour read their cache",
-            f"  {off['notifications_polled']} rewrites on a system notification polled instead: "
-            f"{usd(off['notification_usd'])} less in rewrites, {usd(off['poll_usd'])} more for "
-            f"{off['polls']} polls",
-            f"  {on['relays']} relays: {usd(on['relay_1h_usd'])} less with 5-minute writes, "
-            f"{usd(on['cold_usd'])} more as {on['requests_cold']} requests after a gap of 5 to "
-            "60 minutes rewrite their cache",
-            f"  {on['with_rule']} subagents with the waiting rule, left as they ran"]
         lines = out.splitlines()
-        for line in expected:
-            with self.subTest(line=line[:40]):
-                self.assertIn(line, lines)
-        # the figures the lines carry are all different, so a swapped key shows
-        figures = [usd(off[k]) for k in ("relay_1h_usd", "relay_read_usd", "notification_usd",
-                                         "poll_usd")] + [usd(on[k]) for k in ("relay_1h_usd",
-                                                                              "cold_usd")]
-        self.assertEqual(len(set(figures)), len(figures))
-        counts = [off[k] for k in ("would_be_relays", "relay_rewrites_read",
-                                   "notifications_polled", "polls")]
-        self.assertEqual(counts, [1, 1, 1, 5])
-        self.assertEqual((on["relays"], on["requests_cold"], on["with_rule"]), (1, 1, 1))
+        usd = lambda x: f"${x:,.2f}"  # noqa: E731
+        net = lambda x: ("+" if x >= 0.005 else "-" if x <= -0.005 else "") + usd(abs(x))  # noqa: E731
+        for group, title in (("on", "Embers on, each part undone:"),
+                             ("off", "Embers off, the best Embers could have done in hindsight:")):
+            start = lines.index(title)
+            self.assertEqual(lines[start + 1].split(), ["part", "cost", "saved", "net"])
+            for k, part in enumerate(("relay", "waiting rule", "total")):
+                with self.subTest(group=group, part=part):
+                    p = s[group]["parts"][part]
+                    cells = lines[start + 2 + k][len("  " + part):].split()
+                    self.assertTrue(lines[start + 2 + k].startswith("  " + part))
+                    self.assertEqual(cells[:3], [usd(p["cost_usd"]), usd(p["saved_usd"]),
+                                                 net(p["net_usd"])])
+        on, off = s["on"], s["off"]
+        self.assertIn(f"2 subagents with the rule: 1 poll chain folded, 3 polls gone, 1 wait "
+                      "past 5 minutes", out)
+        self.assertIn("1 relay: 1-hour writes against 1 request after a gap of 5 to 60 minutes",
+                      out)
+        self.assertIn("1 subagent sent work back: 1-hour writes against 1 rewrite under an hour",
+                      out)
+        self.assertIn(f"1 tool wait and 1 notification that went cold: {off['polls']} polls", out)
+        self.assertEqual(on["relays"], 1)
         self.assertNotIn("by date alone", out)
         self.assertNotIn("already on a 1-hour cache", out)
+
+    def test_weeks_split_the_measured_cost_and_the_nets(self):
+        # off agents on day 0, on agents on day 1 and day 8: three weeks from a since on day 0
+        self.every_part()
+        self.fx.agent("on4", [dict(s, at=s["at"] + 8 * 86_400) for s in relay_agent(1800)],
+                      "embers:relay")
+        since = T0.date().isoformat()
+        until = (T0 + timedelta(days=15)).date().isoformat()
+        s = self.fx.summary("--savings", "--since", since, "--until", until)["savings"]
+        weeks = s["weeks"]
+        self.assertEqual([(w["since"][:10], w["until"][:10]) for w in weeks],
+                         [("2030-01-07", "2030-01-14"), ("2030-01-14", "2030-01-21"),
+                          ("2030-01-21", "2030-01-22")])
+        for group in ("off", "on"):
+            self.assertAlmostEqual(sum(w[group]["measured_usd"] for w in weeks),
+                                   s[group]["measured_usd"])
+            for part in ("relay", "waiting rule", "total"):
+                self.assertAlmostEqual(sum(w[group][part] for w in weeks),
+                                       s[group]["parts"][part]["net_usd"])
+        self.assertEqual(weeks[0]["on"]["measured_usd"] > 0, True)
+        self.assertAlmostEqual(weeks[1]["on"]["relay"], s["on"]["parts"]["relay"]["net_usd"] / 2)
+        self.assertEqual((weeks[1]["off"]["measured_usd"], weeks[2]["on"]["measured_usd"]),
+                         (0.0, 0.0))
+        _, out = self.fx.run("--savings", "--since", since, "--until", until)
+        self.assertIn("2030-01-14 .. 2030-01-21", out)
+        self.assertIn("2030-01-21 .. 2030-01-22", out)
+
+    def test_weeks_start_on_the_first_requests_day_when_since_is_open(self):
+        self.every_part()
+        weeks = self.fx.summary("--savings")["savings"]["weeks"]
+        self.assertEqual(weeks[0]["since"][:19], "2030-01-07T00:00:00")
+        self.assertEqual(len(weeks), 1)
 
     def test_date_mode_accounts_for_subagents_without_the_rule(self):
         # on by date: the relay, the agent with the rule, and two agents without it
