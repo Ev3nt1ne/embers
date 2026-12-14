@@ -135,7 +135,9 @@ the waiting rule as they ran. The tool now prices the rule too, by folding its p
 gives the on column $325.33 without Embers and a saving of $14.42, 4.4%: the relay +$10.21 as
 above, and the waiting rule +$4.21, 27 poll chains whose 63 later polls would not have run
 ($1.41), against 16 waits past 5 minutes that would have gone cold ($5.61). The off column is
-unchanged: none of its rewrites came after a tool wait.
+unchanged: none of its rewrites came after a tool wait. The tool now prints this window as two
+uses, split at Embers' first use, and subtracts Embers' own text from every saving: see
+[Did Embers save you money?](#did-embers-save-you-money).
 
 ## Measure your own
 
@@ -205,40 +207,49 @@ not a rewrite; the table counts those apart, as *large writes, not cold*. For ea
 
 ### Did Embers save you money?
 
-`--savings` prints a different table: what your subagents' prompts cost without Embers and with
-it, each group measured the way it ran and computed the other way.
-[math.md](math.md#4-what-embers-saved) derives the computed cells, and
-[the first week with Embers](#the-first-week-with-embers) reads one such table.
+`--savings` prints what Embers saved you, or would have saved you, on your subagents' prompts.
+[math.md](math.md#4-what-embers-saved) derives every figure.
 
 ```
 python3 tools/rewrites.py --since 2026-11-01 --savings                           # by transcript
+python3 tools/rewrites.py --since 2026-11-01 --savings --detail                  # and why
 python3 tools/rewrites.py --since 2026-11-01 --savings --embers-on 2026-11-15..  # by date
 python3 tools/rewrites.py --since 2026-11-01 --savings --rates-before 2026-10-01..2026-11-15
 ```
 
-**Which subagents had Embers.** A subagent counts as *Embers on* when its transcript holds the
-waiting rule that Embers' `SubagentStart` hook injects, or its type is the relay
-(`--relay-type`); any other subagent counts as *Embers off*. A 1-hour agent of your own gets no
-rule, so it counts as off, and so does a subagent in which the hook did not run, whatever the
-date. When your transcripts predate the hook's current wording, or you switched Embers on and off,
-name the dates instead with `--embers-on FROM..TO` (UTC, repeatable, either end may be left out).
-Each request then counts by when it started, whatever its transcript holds, and an agent that
-spans a boundary counts on both sides. `--since` and `--until` set the window as usual;
-`--split`, `--list` and `--detail` do not go with `--savings`.
+**The window decides what it says.** Embers' first use splits time: the first request of a
+subagent whose transcript holds the waiting rule that Embers' `SubagentStart` hook injects, or
+of the relay (`--relay-type`). A window before it is *use A*: what Embers would have cost and
+saved, had it been installed. A window after it is *use B*: what Embers cost and saved. A window
+across it is cut there, and both uses print, each complete on its own. In use B every subagent
+is in the bill: one that ran without Embers, such as a `web-fetch` agent the hook does not
+reach, saved nothing. When your transcripts predate the hook's current wording, or you switched
+Embers on and off, name the dates instead with `--embers-on FROM..TO` (UTC, repeatable, either
+end may be left out): the earliest start is Embers' first use, a range open at its start makes
+the whole window use B, and in use B a request outside every range saved nothing. `--since` and
+`--until` set the window as usual; `--split` and `--list` do not go with `--savings`.
 
-**The table.** One column per group, one row per way of running:
+**The output**, in this order:
 
-| Subagent prompt cost | Embers off | Embers on |
-|---|---|---|
-| without Embers | measured | computed |
-| with Embers | computed | measured |
-| Embers saved | $ and % | $ and % |
+1. A sentence on what Embers is and what the bill is: your subagents' prompts at list prices
+   from [config/prices.toml](../config/prices.toml), each request at its own model, plus
+   Embers' own text in your main sessions.
+2. One answer line per use: *Embers saved $X (exact) / $Y (probabilistic) on a bill of $Z*, or
+   *would have saved* in use A. The bill is the real one.
+3. Per use, a table with two estimates side by side, (i) exact and (ii) probabilistic: the bill
+   without Embers, the bill with it (one of the two is the real one, and the row says which),
+   what Embers saved, and where the saving comes from, one row per part with a line on what the
+   part is: the relay, the waiting rule, the guide, and Embers' own text. A part that (i) cannot
+   price shows *n/a*.
+4. Per use, the weeks: 7 days from `--since` (from the first request's day when it is left
+   out), the week of Embers' first use cut in two, each with the real bill and the saving in
+   (i) and in (ii).
+5. How to read it: what (i) and (ii) assume, per use, and that *+* means Embers saved money and
+   *-* that it cost more than it saved.
 
-A measured cell is the prompt side of every request in the window as it ran: uncached input,
-cache reads and cache writes, at list prices from [config/prices.toml](../config/prices.toml),
-each request at its own model. A computed cell prices the same requests the other way:
+**(i) exact** prices the real requests the other way:
 
-- *Off, computed with Embers: the best Embers could have done, in hindsight.* A subagent with a
+- *Use A, with Embers at its best.* A subagent with a
   cold rewrite on a resume would have been the relay. All its writes are priced at the 1-hour
   write, and each of its rewrites less than an hour after the previous request's start reads the
   tokens it wrote again; its new tail is still written. Its rewrites past the hour stay. In any
@@ -248,94 +259,91 @@ each request at its own model. A computed cell prices the same requests the othe
   counted too. Every other request stays as it ran, a rewrite after a long request included. A
   subagent that already writes to the 1-hour cache, such as an agent of your own with
   `cacheTtl: 1h`, stays as it ran: Embers gives it nothing.
-- *On, computed without Embers: each part undone.* The relay's 1-hour writes are priced at the
-  5-minute write. Each relay request that started between 5 minutes and an hour after the
-  previous request's start, and read its cache, would have found a 5-minute cache gone: what it
-  read is priced as a 5-minute write. In a subagent with the waiting rule, each run of two or
-  more requests that each waited in the rule's form (a Bash `until …; do sleep` loop) folds into
-  one long wait: the first poll's request stays, as the one blocking call, and the polls after
-  it never happen, prompt and output. The request after the run would have come at the same
-  time; when it started more than 5 minutes after the first poll's request began, it finds the
-  cache gone, and what it read is priced as a 5-minute write. Every other subagent is left as
-  it ran, with `--embers-on` those counted on by date without the rule.
+- *Use B, without Embers.* The relay's 1-hour writes are priced at the 5-minute write. Each
+  relay request that started between 5 minutes and an hour after the previous request's start,
+  and read its cache, would have found a 5-minute cache gone: what it read is priced as a
+  5-minute write. In a subagent with the waiting rule, each run of two or more requests that
+  each waited in the rule's form (a Bash `until …; do sleep` loop) folds into one long wait: the
+  first poll's request stays, as the one blocking call, and the polls after it never happen,
+  prompt and output. The request after the run would have come at the same time; when it
+  started more than 5 minutes after the first poll's request began, it finds the cache gone,
+  and what it read is priced as a 5-minute write. Every other subagent is left as it ran, with
+  `--embers-on` those in the dates without the rule.
 
-Under the table, one small table per column gives each part of Embers, the relay, the waiting
-rule and the guide, with what it cost, what it saved and the net, measured and, in the row
-under it, projected; then Embers' own costs; then two totals. The measured total is the
-column's *Embers saved*; the projected total adds the projected rows and the own costs.
+(i) holds fixed how the main session acted. It cannot price the guide, whose effect is a
+resume that did not happen, so the guide's row reads *n/a* there.
 
 | Part | Cost | Saved |
 |---|---|---|
-| on: relay | the 1-hour premium on its writes | its late requests, which a 5-minute cache would have rewritten |
-| on: waiting rule | the polls after the first in each chain | the chains' next requests, which one long wait would have left cold |
-| on: guide | nothing measurable | nothing measurable |
-| off: relay | the 1-hour premium on the writes it does not read instead | the rewrites under an hour, read instead |
-| off: waiting rule | the polls | the rewrites after a tool wait or a notification |
-| off: guide | none in hindsight | none in hindsight |
-| own costs | the guide, the rule and the relay's line in every context that carries them | |
+| use B: relay | the 1-hour premium on its writes | its late requests, which a 5-minute cache would have rewritten |
+| use B: waiting rule | the polls after the first in each chain | the chains' next requests, which one long wait would have left cold |
+| use A: relay | the 1-hour premium on the writes it does not read instead | the rewrites under an hour, read instead |
+| use A: waiting rule | the polls | the rewrites after a tool wait or a notification |
+| both: Embers' own text | the guide, the rule and the relay's line in every context that carries them | |
 
-**The projected rows** price the main session's behaviour, which the measured rows hold fixed,
-from rates measured in a reference period: how often work went back to a subagent after its
-5-minute cache had lapsed (a *late return*), how large the subagent was, and how often agents
-kept a long wait warm by polling. The on column takes them from the period before Embers, the
-off column from the period with it; by default the first request with Embers splits the two,
-and `--rates-before FROM..TO` and `--rates-with FROM..TO` name them. Under each column's table,
-the rates and the period they came from are printed.
+**(ii) probabilistic** prices the main session's behaviour, which (i) holds fixed, from rates
+measured in a reference period: how often work went back to a subagent after its 5-minute
+cache had lapsed (a *late return*), how large the subagent was, and how often agents kept a
+long wait warm by polling. Use B takes them from the period before Embers, use A from the
+period with it; by default Embers' first use splits the two, and `--rates-before FROM..TO` and
+`--rates-with FROM..TO` name them. The rates are applied week by week, to each week's
+subagents.
 
-| Part | On column: without Embers, from the rates before | Off column: with Embers, from the rates with |
+| Part | Use B: without Embers, from the rates before | Use A: with Embers, from the rates with |
 |---|---|---|
-| relay | as measured, but credited only with the late returns the rate before Embers expects | the 1-hour premium per subagent; relays catch late returns under the hour at the rate with Embers |
-| waiting rule | as measured, less the share of long waits agents polled on their own | the hindsight's polls, for the share of cold waits the rule's agents would have polled |
+| relay | as in (i), but credited only with the late returns the rate before Embers expects | the 1-hour premium per subagent; relays catch late returns under the hour at the rate with Embers |
+| waiting rule | as in (i), less the share of long waits agents polled on their own | (i)'s polls, for the share of cold waits the rule's agents would have polled |
 | guide | the late returns over 150,000 tokens the rate expects and the week did not show went to fresh agents: each saves a cold resume and costs a fresh agent | the week's late returns over 150,000 tokens that relays do not catch, and that the rate with Embers does not leave cold, go to fresh agents |
 
 [math.md](math.md#4-what-embers-saved) derives each one, and how a fresh agent is priced.
 
-**The own costs** are the guide (in every main session, background sessions included), the
-waiting rule (in every 5-minute subagent) and the relay's line in the list of agent types (in
-every main session, and every subagent that can start agents). Each is priced request by
-request, written once and read after, written again when the cache was gone. With `--savings`
-the tool also reads the main sessions' transcripts, `<project>/<session>.jsonl`, for this row;
-it keeps only the length of Embers' text, never the text. A fork carries its parent session's
-guide. Where Embers was off, the row is what today's texts would have cost there.
+**Embers' own text**, subtracted in (i) and in (ii), is the guide (in every main session,
+background sessions included), the waiting rule (in every 5-minute subagent) and the relay's
+line in the list of agent types (in every main session, and every subagent that can start
+agents). Each is priced request by request, written once and read after, written again when
+the cache was gone. With `--savings` the tool also reads the main sessions' transcripts,
+`<project>/<session>.jsonl`, for this row; it keeps only the length of Embers' text, never the
+text. A fork carries its parent session's guide. In use B the row is the copies the
+transcripts carry; in use A it is an estimate, which the output says: today's texts, added to
+every main session and subagent where the transcripts have none.
 
-A note beside each row counts what it priced. Then the same nets week by week, one table per
-column, 7 days from `--since` (from the first request's day when `--since` is left out), with the
-column's measured cost beside them, to see whether one week drives the result. Each amount
-falls in the week its request started, a projected amount in its week. `--json` carries the
-same figures: the parts (`parts`), the own costs (`own`), the rates and the per-week counts of
-each projection (`projection`), and the weeks (`weeks`).
+**`--detail`** adds, per use, each part's cost and saving in (i) and in (ii), a line on why each
+row reads as it does with the counts it priced, the counts of subagents, requests and main
+sessions, the rates (ii) rests on and their period, and each part's net week by week; and, at
+the end, what neither estimate can see. `--json` carries the same figures, one entry per use in
+`uses`: its two estimates (`exact`, `probabilistic`), the parts (`parts`), Embers' own text
+(`own`), the rates and the per-week counts of (ii) (`projection`), and the weeks (`weeks`).
 
 **How to read it.**
 
-- Read each column's *Embers saved* row on its own. The two columns are different subagents
-  doing different work, so their costs are not comparable with each other.
-- The measured rows replay what happened; the projected rows ask what the main session would
-  have done otherwise, from what it did in another period. Read the two totals side by side:
-  where they differ, the difference is behaviour the replay holds fixed.
+- Read each use on its own. Use A and use B are different stretches of work, so their bills are
+  not comparable with each other.
+- (i) replays what happened; (ii) asks what the main session would have done otherwise, from
+  what it did in another period. Read the two side by side: where they differ, the difference
+  is behaviour that (i) holds fixed.
 - The guide's fresh agents are never observed: a resume that did not happen leaves nothing in
-  the transcripts. The projected guide row counts the late returns over 150,000 tokens that the
+  the transcripts. (ii)'s guide row counts the late returns over 150,000 tokens that the
   reference rate expects and the window did not show, and prices each as a fresh agent, whose
   lost work is the one the guide's threshold implies. If such work was simply not sent back, the
   real saving was larger; if the window's work would have come back less often anyway, smaller.
-- A projection applies another period's rates per subagent. Work that differs between the two
-  periods, in how often it comes back or how large it grows, moves the projected rows; name the
-  periods with `--rates-before` and `--rates-with` to test that.
-- The measured on column's saving is no bound either way. The waiting rule's row credits the
-  rule with every poll chain in a subagent that had it, though agents polled long jobs before
-  Embers too; its projected row takes out the share they polled on their own. A wait in another
-  form than the rule's, which the rule kept warm, is credited in neither, which makes the real
-  saving larger. The relay's measured row counts each late return as a cold resume of the same
-  agent; its projected row credits only as many as the rate before Embers expects.
-- The off column is the best Embers could have done: the relay picked exactly where work came
+- (ii) applies another period's rates per subagent. Work that differs between the two periods,
+  in how often it comes back or how large it grows, moves it; name the periods with
+  `--rates-before` and `--rates-with` to test that.
+- In use B, neither estimate is a bound. (i)'s waiting rule row credits the rule with every poll
+  chain in a subagent that had it, though agents polled long jobs before Embers too; (ii) takes
+  out the share they polled on their own. A wait in another form than the rule's, which the rule
+  kept warm, is credited in neither, which makes the real saving larger. (i)'s relay row counts
+  each late return as a cold resume of the same agent; (ii) credits only as many as the rate
+  before Embers expects.
+- In use A, (i) is the best Embers could have done: the relay picked exactly where work came
   back, and nowhere else, and every wait that went cold polled, however long, as the rule does,
   past the break-even of [math.md](math.md#3-waiting-on-a-tool) included. A relay picked for
   one-shot work pays the 1-hour write for nothing, so the real saving there may be smaller.
-- A negative saving means Embers cost that group more than it saved.
-- The own costs count Embers' text at 2.85 characters a token (`config/prices.toml`, `[text]`,
-  measured on the author's transcripts).
+- A negative saving means Embers cost more than it saved.
+- Embers' own text counts at 2.85 characters a token (`config/prices.toml`, `[text]`, measured
+  on the author's transcripts).
 - Prompt side only, at list prices; the polls' output, added or taken away, is the one output
-  cost counted. On a
-  subscription, the dollars stand for weight against your usage limit.
+  cost counted. On a subscription, the dollars stand for weight against your usage limit.
 
 ## Recompute the thresholds
 

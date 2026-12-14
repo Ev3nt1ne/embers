@@ -240,10 +240,12 @@ turns are.
 
 ## 4. What Embers saved
 
-`tools/rewrites.py --savings` (code: `with_embers()` and `without_embers()`) prices one group of
-subagents as it ran and computes what the same requests would have cost the other way. This
-section derives the computed cells; [measuring.md](measuring.md#did-embers-save-you-money) says how
-to run it.
+`tools/rewrites.py --savings` splits its window at Embers' first use: before it, *use A*, what
+Embers would have cost and saved; from it on, *use B*, what it cost and saved. Each use has two
+estimates: (i) exact prices the real requests the other way (code: `with_embers()` in use A,
+`without_embers()` in use B); (ii) probabilistic prices the main session's behaviour from rates
+measured in another period (`project_off()`, `project_on()`). This section derives both;
+[measuring.md](measuring.md#did-embers-save-you-money) says how to run it.
 
 **Notation.** For a request: u its uncached input, R what it read from the cache, W5 and W1 what
 it wrote to the 5-minute and the 1-hour cache, g its gap from the previous request's start. For a
@@ -252,14 +254,18 @@ cached. Its new tail, which a warm request writes too, is not in X. Costs are in
 tokens of the request's own model, as above; the tool multiplies each request by its model's
 base price.
 
-**Measured cell.** The prompt side of every request in the group, as it ran:
+**The real bill (fact, priced).** The prompt side of every subagent request in the use, as it
+ran, plus, in use B, the cost of Embers' own text in the main sessions (below):
 
 ```
 M = Σ (u + r R + w5 W5 + w1 W1)
 ```
 
-**Without Embers, computed with it (inference; the off column).** Each subagent changes in one of
-two ways, or not at all.
+In use A the real bill is the one without Embers, in use B the one with it. Every subagent with
+requests in the use is in it; in use B, one that ran without Embers saved nothing.
+
+**Use A, (i) exact: with Embers, computed (inference).** Each subagent changes in one of two
+ways, or not at all.
 
 - *A subagent with a cold rewrite on a resume would have been the relay.* Every write moves to
   the 1-hour price, and each rewrite under the hour reads its X instead of writing it. With W the
@@ -285,12 +291,13 @@ two ways, or not at all.
   5-minute cache. A subagent that already writes to the 1-hour cache stays whole, Δ = 0: the
   hook gives it no rule, and it has the relay's cache already.
 
-This column is the best Embers could have done, in hindsight: the relay picked exactly for the
+This estimate is the best Embers could have done, in hindsight: the relay picked exactly for the
 subagents that were sent work back, and for no other, and every wait that went cold polled,
 however long. A relay picked for one-shot work pays `(w1 − w5) W` for nothing, and a wait past
 section 3's wait* costs more in polls than it saves.
 
-**With Embers, computed without it (inference; the on column).** Each part of Embers is undone.
+**Use B, (i) exact: without Embers, computed (inference).** Each part of Embers is taken away
+from the subagents that ran with it; a subagent that ran without it is left as it ran.
 
 - *The relay.* Its 1-hour writes move to the 5-minute price, and each request that came between
   the two lifetimes after the previous request's start, was not itself a rewrite, and read its
@@ -315,39 +322,39 @@ section 3's wait* costs more in polls than it saves.
 
   A run of one poll is left as it ran: the job ended within one wait, as it would have without
   the rule.
-- *Everything else stays as it ran*, with `--embers-on` the subagents counted on by date without
-  the rule.
+- *Everything else stays as it ran*, with `--embers-on` the subagents in the dates without the
+  rule.
 
-What the transcripts cannot show pulls both ways, so this column's saving is no bound either
-way. A cold resume the guide replaced with a fresh agent leaves nothing to price, and makes the
-real saving larger (the projected rows below estimate it); so does a wait in another form than
-the rule's, which the rule kept warm.
+What the transcripts cannot show pulls both ways, so this estimate's saving is no bound either
+way. A cold resume the guide replaced with a fresh agent leaves nothing to price, so (i) shows
+the guide as n/a: it makes the real saving larger, and (ii) below estimates it. So does a wait
+in another form than the rule's, which the rule kept warm.
 The rule's term credits every chain to the rule, though agents polled long jobs before Embers
 too: where an agent would have polled anyway, the rule neither cost nor saved that chain. The
 relay's term counts each late return as a cold resume of the same agent; a main session that
 would have started a fresh agent instead (section 1) would have paid less, and the relay saved
 less.
 
-**Per part and per week.** Each column's Δ splits by part, and each part into a cost and a
+**Per part and per week.** Each use's Δ splits by part, and each part into a cost and a
 saving, each amount dated by the start of its request:
 
 | Part | Cost | Saving |
 |---|---|---|
-| on: relay | `(w1 − w5) W1` | `(w5 − r) Σ R` |
-| on: waiting rule | `Σ (P_i + o Y_i)` | `(w5 − r) R_N`, for the chains past 300 s |
-| off: relay | `(w1 − w5)(W − X<)` | `(w5 − r) X<` |
-| off: waiting rule | `n (r X + w5 t + o y)` | `(w5 − r) X` |
+| use B: relay | `(w1 − w5) W1` | `(w5 − r) Σ R` |
+| use B: waiting rule | `Σ (P_i + o Y_i)` | `(w5 − r) R_N`, for the chains past 300 s |
+| use A: relay | `(w1 − w5)(W − X<)` | `(w5 − r) X<` |
+| use A: waiting rule | `n (r X + w5 t + o y)` | `(w5 − r) X` |
 
-The off column's relay uses the second form of its Δ above. A part's net is its saving less its
-cost, and the nets of the two parts add up to the column's saving. The tool sums the same
-amounts by the week their request started.
+Use A's relay uses the second form of its Δ above. A part's net is its saving less its cost,
+and the nets of the two parts, less Embers' own text (below), add up to (i)'s saving. The tool
+sums the same amounts by the week their request started.
 
-**The projected rows (inference).** The measured rows replay the same requests with a part
-undone, or added. They cannot see how the main session would have behaved otherwise: without
-Embers it sends work back to ordinary agents and resumes them cold; with Embers it sends work it
-plans to return to a relay, and starts a fresh agent rather than resume a cold one over X. The
-projected rows price that shift from rates measured in a *reference period*, applied to each
-week's subagents.
+**(ii) probabilistic (inference).** (i) replays the same requests with a part taken away, or
+added. It cannot see how the main session would have behaved otherwise: without Embers it sends
+work back to ordinary agents and resumes them cold; with Embers it sends work it plans to return
+to a relay, and starts a fresh agent rather than resume a cold one over X. (ii) prices that
+shift from rates measured in a *reference period*, applied to each week's subagents, every
+subagent of the use counted.
 
 A *late return* is a request caused by a resume, work sent back by the manager, more than the
 5-minute lifetime after the previous request's start. Its C is what the previous request left in
@@ -373,41 +380,42 @@ wait or a notification (gone cold).
 resume costs `(w5 + k r) C`, a fresh agent `(w5 + k r)(S + F) + D (w5 + o h + k r)`. The tool
 takes D at the value the guide's X implies, `D_X = (X − S − F)/g`, so that a fresh agent costs
 `(w5 + k r) X` and each replaced resume saves `(w5 + k r)(C − X)`. The guide's threshold is the
-author's estimate of the lost work, and the projection uses it as such.
+author's estimate of the lost work, and (ii) uses it as such.
 
-*The on column, from the period before Embers.* In week w, with A_w subagents, the main session
+*Use B, from the period before Embers.* In week w, with A_w subagents, the main session
 without Embers would have made `E = λ A_w` late returns, each a cold resume; it made n_O to
 ordinary agents and n_R to relays.
 
-- *Relay, projected.* The relay is credited only with the late returns the rate predicts:
-  `κ = min(1, max(0, E − n_O) / n_R)`. Its cost is the measured premium; its saving is the
-  measured saving, with the part on resumes scaled by κ. A relay that made returning cheap
-  enough to send back more work than before is not credited for the extra returns.
-- *Waiting rule, projected.* Of the week's c waits kept warm and q gone cold in the rule's
-  agents, agents would have polled `p_own (c + q)` on their own. The rule is credited with the
-  rest: its measured cost and saving times `u = max(0, c − p_own (c + q)) / c` (or `1 − p_own`
-  in a week with no wait kept warm).
-- *Guide, projected.* `m = max(0, λ_X A_w − n_X)` returns over X that the rate expects and the
-  week did not show, n_X counting those that came to a relay or an ordinary agent, went to fresh
-  agents: saving `m R̄_X`, cost `m F̄_X`.
+- *Relay.* The relay is credited only with the late returns the rate predicts:
+  `κ = min(1, max(0, E − n_O) / n_R)`. Its cost is (i)'s premium; its saving is (i)'s saving,
+  with the part on resumes scaled by κ. A relay that made returning cheap enough to send back
+  more work than before is not credited for the extra returns.
+- *Waiting rule.* Of the week's c waits kept warm and q gone cold in the rule's agents, agents
+  would have polled `p_own (c + q)` on their own. The rule is credited with the rest: (i)'s cost
+  and saving times `u = max(0, c − p_own (c + q)) / c` (or `1 − p_own` in a week with no wait
+  kept warm).
+- *Guide.* `m = max(0, λ_X A_w − n_X)` returns over X that the rate expects and the week did not
+  show, n_X counting those that came to a relay or an ordinary agent, went to fresh agents:
+  saving `m R̄_X`, cost `m F̄_X`.
 
-*The off column, from a period with Embers.* The week's own late returns are what the main
-session did without Embers; the rates say how it would have met them with Embers.
+*Use A, from a period with Embers.* The week's own late returns are what the main session did
+without Embers; the rates say how it would have met them with Embers.
 
-- *Relay, projected.* Cost `π A_w`. The relays catch `c_R = min(n_<h, λ_R A_w)` of the week's
-  n_<h late returns under the hour, each saving the week's mean `(w5 − r) C` over them.
-- *Guide, projected.* Of the week's n_X late returns over X, less those the relays caught (in
-  the share of the returns under the hour that are over X) and less `λ_O,X A_w` still resumed
-  cold, the rest went to fresh agents, priced at the week's own means of `(w5 + k r) C` and
-  the fresh agent's cost.
-- *Waiting rule, projected.* The hindsight's polls and rewrites avoided, times
+- *Relay.* Cost `π A_w`. The relays catch `c_R = min(n_<h, λ_R A_w)` of the week's n_<h late
+  returns under the hour, each saving the week's mean `(w5 − r) C` over them.
+- *Guide.* Of the week's n_X late returns over X, less those the relays caught (in the share of
+  the returns under the hour that are over X) and less `λ_O,X A_w` still resumed cold, the rest
+  went to fresh agents, priced at the week's own means of `(w5 + k r) C` and the fresh agent's
+  cost.
+- *Waiting rule.* (i)'s polls and rewrites avoided, times
   `v = min(1, max(0, p_rule (c + q) − c) / q)`, with c the week's waits kept warm and q those
   gone cold: with the rule, agents keep `p_rule` of their long waits warm, and c of them they
   kept warm already.
 
-Each projected amount is dated at the start of its week, so the weekly split covers it; a
-window's projection is the sum of its weeks. When a reference period has no subagents, the
-projected relay and waiting rule rows repeat the measured ones and the guide is not projected.
+Each amount of (ii) is dated at the start of its week, so the weekly split covers it; a use's
+(ii) is the sum of its weeks. The week of Embers' first use is cut there, a part in each use.
+When a reference period has no subagents, (ii)'s relay and waiting rule repeat (i)'s and the
+guide is not priced (n/a).
 
 **Embers' own costs (fact from the transcripts, priced by inference).** Embers adds text to
 contexts: the guide in every main session (the SessionStart hook), the waiting rule in every
@@ -417,29 +425,31 @@ parent session's context and carries its guide and relay line, though its transc
 record them. Each copy of t tokens (its characters over the price file's `chars_per_token`,
 2.85, measured) is priced request by request: the request it arrives with writes it, at that
 request's write price; a later request reads it, `r t`, when it read past the copy's place, and
-writes it again when its cache was gone; a compaction drops it. Where Embers was on, the copies
-are those the transcripts record; where it was off, the computed column adds today's texts: the
-guide and the relay's line at a main session's start and after each compaction, the rule at a
-5-minute subagent's start, the relay's line where a subagent was given a list of agent types.
-The hooks' run time costs no tokens.
+writes it again when its cache was gone; a compaction drops it. In use B, the copies are those
+the transcripts record. In use A, the tool adds today's texts, an estimate the output says it
+is: the guide and the relay's line at a main session's start and after each compaction, the
+rule at a 5-minute subagent's start, the relay's line where a subagent was given a list of
+agent types. The hooks' run time costs no tokens. With O the own text's cost, O_main its part
+in the main sessions:
 
-**Totals.** The measured total is the measured parts, the table's *Embers saved*. The projected
-total is the projected parts and the own costs.
-
-**Saved.** Per column, without minus with: `−Δ` in the off column, `Δ` in the on column; the
-share is the saving over the cost without Embers. The two columns are different subagents doing
-different work, so each is read on its own.
+**Saved.** Each estimate subtracts O. In (i), the saving is `−Δ − O` in use A and `Δ − O` in
+use B; in (ii), the sum of its parts less O. Each use prints two bills per estimate, one of them
+the real one: in use A, without Embers `M`, with it `M` less the saving; in use B, with Embers
+`M + O_main`, without it that plus the saving. A subagent's copies are already in M; the main
+sessions' are not, so the bill counts them where they were paid. The two uses are different
+stretches of work, so each is read on its own.
 
 **The ceiling.** No way of running can save more than every rewrite finding its cache warm at no
 premium: `Σ (w5 − r) X` over the rewrites, the tool's *avoidable had each been warm*. In the
 author's two weeks before Embers that was $52.37 of $494.66 of subagent prompt cost, 10.6%
-(fact, the tool's output). The off column's computed saving, $33.95, is about two thirds of it
-(inference, from the figures in [measuring.md](measuring.md#the-first-week-with-embers)).
+(fact, the tool's output). Use A's (i) saving there before Embers' own text, $33.95, is about
+two thirds of it (inference, from the figures in
+[measuring.md](measuring.md#the-first-week-with-embers)).
 
 **What would change it:** the write prices, which set the relay's premium against what it saves;
 how well the main session picks the relay; for the polls, the same r, T, t and y as section 3;
-and, for the projected rows, the reference periods: rates per subagent carry over only as far
-as the work in the two periods is alike.
+and, for (ii), the reference periods: rates per subagent carry over only as far as the work in
+the two periods is alike.
 
 ## The author's measured case
 
