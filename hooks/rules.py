@@ -106,7 +106,12 @@ Why: an agent's prompt cache expires {ttl5_s} after its last request ({ttl1_s} f
 Choosing an agent:
 - Long project work that edits files, or must outlive this session: a background session.
 - A one-shot task: a subagent ({ttl5_adj} cache).
-- Work you plan to send back to the same agent later than {warm_5m_s} after it finishes, such as review rounds: embers:relay ({ttl1_adj} cache). Not for work that only might come back.
+- Work you will send back to the same agent after something that takes over {warm_5m_s} (the user's answer of any kind: a review, a confirmation, a permission; other agents' results; a long job): embers:relay ({ttl1_adj} cache). Not when you will answer it as soon as it reports, not when the follow-up goes to another agent, not for work that only might come back.
+
+Reusing an agent:
+- A new agent reads its tools and instructions, then the files it needs: often over 100,000 tokens before it acts.
+- More work on the same folder, task or topic: send it to the relay you started for it, or to a subagent that finished under {warm_5m_s} ago and whose context is still small.
+- Start a new agent for another agent type, an unrelated job or folder, a context already large, or a task that needs a long new brief.
 
 When a subagent finishes and you may send it more work: run `date` and keep the time.
 

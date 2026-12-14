@@ -40,10 +40,10 @@ inherits every tool, and no `model` field, so it runs on the model of the sessio
 Its body is short: its expertise comes from each call's brief, and it ends with a report that
 keeps fact and inference apart.
 
-Its description tells the main session when to pick it: work the main session plans to send
-back to the same agent after the 5-minute cache would lapse, such as review rounds, ping-pong
-between the main session and the agent, or follow-ups it has planned. Not one-shot tasks, nor
-work that only might come back, where the 5-minute agent is cheaper.
+Its description tells the main session when to pick it: work the main session will send back
+to the same agent after something that takes longer than the 5-minute cache lasts, such as the
+user's answer of any kind, other agents' results, or a long job. Not one-shot tasks, nor work
+that only might come back, where the 5-minute agent is cheaper.
 
 ### The waiting rule
 
@@ -86,8 +86,16 @@ work back to one:
 - a **background session** for long project work that edits files, or must outlive the current
   session;
 - a **5-minute subagent** for a one-shot task;
-- **`embers:relay`** for work the main session plans to send back more than 240 seconds after the
-  agent finishes, such as review rounds; not for work that only might come back;
+- **`embers:relay`** for work the main session will send back to the same agent after something
+  that takes over 240 seconds (the user's answer of any kind: a review, a confirmation, a
+  permission; other agents' results; a long job); not when the main session will answer it as
+  soon as it reports, not when the follow-up goes to another agent, not for work that only might
+  come back;
+- **reusing an agent**: a new agent reads its tools and instructions, then the files it needs,
+  often over 100,000 tokens before it acts; more work on the same folder, task or topic goes to
+  the relay started for it, or to a subagent that finished under 240 seconds ago and whose
+  context is still small; a new agent is started for another agent type, an unrelated job or
+  folder, a context already large, or a task that needs a long new brief;
 - **sending work back**: run `date` when a subagent finishes and keep the time; resume it within
   240 seconds of its finish (59 minutes for the relay); later, resume it only if its
   `subagent_tokens` is under 150,000, or under 350,000 when it holds work not saved anywhere

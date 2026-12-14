@@ -39,7 +39,12 @@ Why: an agent's prompt cache expires 5 minutes after its last request (1 hour fo
 Choosing an agent:
 - Long project work that edits files, or must outlive this session: a background session.
 - A one-shot task: a subagent (5-minute cache).
-- Work you plan to send back to the same agent later than 240 seconds after it finishes, such as review rounds: embers:relay (1-hour cache). Not for work that only might come back.
+- Work you will send back to the same agent after something that takes over 240 seconds (the user's answer of any kind: a review, a confirmation, a permission; other agents' results; a long job): embers:relay (1-hour cache). Not when you will answer it as soon as it reports, not when the follow-up goes to another agent, not for work that only might come back.
+
+Reusing an agent:
+- A new agent reads its tools and instructions, then the files it needs: often over 100,000 tokens before it acts.
+- More work on the same folder, task or topic: send it to the relay you started for it, or to a subagent that finished under 240 seconds ago and whose context is still small.
+- Start a new agent for another agent type, an unrelated job or folder, a context already large, or a task that needs a long new brief.
 
 When a subagent finishes and you may send it more work: run `date` and keep the time.
 
@@ -72,10 +77,28 @@ class Texts(unittest.TestCase):
 
     def test_texts_word_for_word_at_todays_numbers(self):
         # the owner's final texts (2026-11-19), with the waiting rule's "one per response"
-        # (2026-11-26) and the guide's relay line for work planned to come back (2026-11-26);
-        # FALLBACK holds today's numbers (test above)
+        # (2026-11-26), the guide's relay line for work sent back after a long wait and its
+        # "Reusing an agent" block (2026-12-14); FALLBACK holds today's numbers (test above)
         self.assertEqual(rules.manager_guide(rules.FALLBACK), GUIDE_TODAY)
         self.assertEqual(rules.waiting_rule(rules.FALLBACK), WAITING_TODAY)
+
+    def test_guide_has_the_reusing_block_before_sending_more_work(self):
+        # the owner's "Reusing an agent" block (2026-12-14), whole, between "Choosing an agent"
+        # and "Sending more work to a finished subagent"
+        guide = rules.manager_guide(rules.FALLBACK)
+        block = (
+            "Reusing an agent:\n"
+            "- A new agent reads its tools and instructions, then the files it needs: often over "
+            "100,000 tokens before it acts.\n"
+            "- More work on the same folder, task or topic: send it to the relay you started for "
+            "it, or to a subagent that finished under 240 seconds ago and whose context is still "
+            "small.\n"
+            "- Start a new agent for another agent type, an unrelated job or folder, a context "
+            "already large, or a task that needs a long new brief.\n")
+        self.assertEqual(guide.count(block), 1)
+        order = [guide.index(h) for h in ("Choosing an agent:", "Reusing an agent:",
+                                          "Sending more work to a finished subagent:")]
+        self.assertEqual(order, sorted(order))
 
     def test_waiting_rule_quotes_the_numbers(self):
         n = rules.numbers()[0]
@@ -95,7 +118,8 @@ class Texts(unittest.TestCase):
                       f"({n['ttl1_s'] // 3600} hour for embers:relay",
                       f"at about {n['write_over_read']:g} times the cost",
                       f"a subagent ({n['ttl5_s'] // 60}-minute cache)",
-                      f"later than {n['warm_5m_s']} seconds after it finishes",
+                      f"after something that takes over {n['warm_5m_s']} seconds",
+                      f"finished under {n['warm_5m_s']} seconds ago",
                       f"embers:relay ({n['ttl1_s'] // 3600}-hour cache)",
                       f"Within {n['warm_5m_s']} seconds of its finish "
                       f"({n['warm_1h_s'] // 60} minutes for embers:relay)",
@@ -144,7 +168,8 @@ class Texts(unittest.TestCase):
         self.assertIn("expires 6 minutes after", guide)
         self.assertIn("a subagent (6-minute cache)", guide)
         self.assertIn("about 12.5 times the cost", guide)
-        self.assertIn("later than 270 seconds after", guide)
+        self.assertIn("takes over 270 seconds (", guide)
+        self.assertIn("finished under 270 seconds ago", guide)
         self.assertIn("(58.5 minutes for embers:relay)", guide)
         self.assertIn("under 120,000, or under 400,000 when", guide)
         self.assertIn("treat it as over 120,000.", guide)
